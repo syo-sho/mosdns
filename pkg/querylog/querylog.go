@@ -23,16 +23,20 @@
 package querylog
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/miekg/dns"
+	"go.uber.org/zap"
 )
 
 const (
@@ -126,10 +130,15 @@ func matchRCode(e Entry, filter string) bool {
 
 // Config controls query recording.
 type Config struct {
-	Enable         bool `yaml:"enable"`
-	MaxEntries     int  `yaml:"max_entries"`
-	RedactClientIP bool `yaml:"redact_client_ip"`
-	RedactDomain   bool `yaml:"redact_domain"`
+	Enable         bool          `yaml:"enable"`
+	MaxEntries     int           `yaml:"max_entries"`
+	RedactClientIP bool          `yaml:"redact_client_ip"`
+	RedactDomain   bool          `yaml:"redact_domain"`
+	Persist        PersistConfig `yaml:"persist"`
+
+	// PersistDir is the resolved absolute directory inside the -d working dir.
+	// It is set by coremain after validating the configured relative path.
+	PersistDir string `yaml:"-"`
 }
 
 // Validate applies defaults and checks bounds.
@@ -139,6 +148,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxEntries < 0 || c.MaxEntries > MaxAllowedEntries {
 		return fmt.Errorf("webui.query_log.max_entries must be between 0 and %d", MaxAllowedEntries)
+	}
+	if c.Persist.Enable {
+		return c.Persist.Validate()
 	}
 	return nil
 }
@@ -268,6 +280,7 @@ type Filter struct {
 	QType    string
 	Rcode    string
 	Keyword  string
+	Source   string // "", "memory", "disk", "all"
 	Page     int
 	PageSize int
 }
@@ -281,6 +294,9 @@ type Stats struct {
 	CacheHits    uint64  `json:"cache_hits"`
 	CacheHitRate float64 `json:"cache_hit_rate"`
 	AvgElapsedMS float64 `json:"avg_elapsed_ms"`
+	DiskEnabled  bool    `json:"disk_enabled"`
+	DiskFiles    int     `json:"disk_files"`
+	DiskBytes    int64   `json:"disk_bytes"`
 }
 
 // QueryResult is a paginated response for GET /api/v1/queries.
@@ -293,7 +309,8 @@ type QueryResult struct {
 }
 
 type runtimeConfig struct {
-	cfg Config
+	cfg     Config
+	diskDir string
 }
 
 var globalRecorder = NewRecorder()
@@ -303,7 +320,8 @@ func Global() *Recorder { return globalRecorder }
 
 // Recorder is a bounded, non-blocking ring buffer with SSE fan-out.
 type Recorder struct {
-	rt atomic.Value // runtimeConfig
+	rt   atomic.Value // runtimeConfig
+	disk atomic.Pointer[diskWriter]
 
 	nextSeq atomic.Uint64
 
@@ -326,9 +344,15 @@ func NewRecorder() *Recorder {
 }
 
 // Configure applies a new config and resets buffered entries and subscribers.
+// If disk persistence is enabled but the directory is unusable, the recorder
+// logs a warning and degrades to memory-only operation.
 func (r *Recorder) Configure(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
+	}
+	oldWriter := r.disk.Swap(nil)
+	if oldWriter != nil {
+		oldWriter.Stop()
 	}
 	r.mu.Lock()
 	oldSubs := r.subs
@@ -343,8 +367,31 @@ func (r *Recorder) Configure(cfg Config) error {
 	for _, ch := range oldSubs {
 		close(ch)
 	}
-	r.rt.Store(runtimeConfig{cfg: cfg})
+
+	diskDir := ""
+	if cfg.Enable && cfg.Persist.Enable {
+		if cfg.PersistDir == "" {
+			return errors.New("webui.query_log.persist.dir is not resolved")
+		}
+		diskDir = cfg.PersistDir
+		dw, err := newDiskWriter(diskDir, cfg.Persist, func() { r.disk.Store(nil) })
+		if err != nil {
+			mlog.S().Warn("query log disk persistence disabled, memory only", zap.Error(err))
+			diskDir = ""
+		} else {
+			r.disk.Store(dw)
+		}
+	}
+	r.rt.Store(runtimeConfig{cfg: cfg, diskDir: diskDir})
 	return nil
+}
+
+// Stop flushes and stops optional disk persistence.
+func (r *Recorder) Stop() {
+	dw := r.disk.Swap(nil)
+	if dw != nil {
+		dw.Stop()
+	}
 }
 
 // Enabled reports whether recording is active. Lock-free for the hot path.
@@ -470,23 +517,99 @@ func (r *Recorder) Record(rec Record) {
 		}
 	}
 	r.mu.Unlock()
+	if dw := r.disk.Load(); dw != nil {
+		select {
+		case dw.ch <- e: // Drop disk event on full queue; never block DNS.
+		default:
+		}
+	}
 }
 
 // Query returns a filtered, newest-first page of entries plus stats.
+// Source selects memory (default), disk, or a merged view of both.
 func (r *Recorder) Query(f Filter) QueryResult {
+	rt := r.rt.Load().(runtimeConfig)
+	switch f.Source {
+	case "disk":
+		return r.queryDisk(f, rt)
+	case "all":
+		return r.queryAll(f, rt)
+	default:
+		return r.queryMemory(f, rt)
+	}
+}
+
+func (r *Recorder) memoryEntries() []Entry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	cfg := r.rt.Load().(runtimeConfig).cfg
+	out := make([]Entry, 0, r.count)
+	for k := r.count; k > 0; k-- {
+		out = append(out, r.buf[(r.head+k-1)%len(r.buf)])
+	}
+	return out
+}
 
+func (r *Recorder) queryMemory(f Filter, rt runtimeConfig) QueryResult {
+	entries := filterEntries(r.memoryEntries(), f)
+	r.mu.RLock()
+	stats := r.statsLocked(rt)
+	r.mu.RUnlock()
+	return paginate(entries, f, stats)
+}
+
+func (r *Recorder) queryDisk(f Filter, rt runtimeConfig) QueryResult {
+	var entries []Entry
+	if rt.diskDir != "" {
+		diskEntries, _, _ := readDiskEntries(rt.diskDir)
+		entries = filterEntries(diskEntries, f)
+	}
+	r.mu.RLock()
+	stats := r.statsLocked(rt)
+	r.mu.RUnlock()
+	return paginate(entries, f, stats)
+}
+
+func (r *Recorder) queryAll(f Filter, rt runtimeConfig) QueryResult {
+	mem := r.memoryEntries()
+	seen := make(map[string]struct{}, len(mem))
+	for _, e := range mem {
+		seen[entryKey(e)] = struct{}{}
+	}
+	merged := mem
+	if rt.diskDir != "" {
+		diskEntries, _, _ := readDiskEntries(rt.diskDir)
+		for _, e := range diskEntries {
+			if _, dup := seen[entryKey(e)]; dup {
+				continue
+			}
+			seen[entryKey(e)] = struct{}{}
+			merged = append(merged, e)
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].ID != merged[j].ID {
+			return merged[i].ID > merged[j].ID
+		}
+		return merged[i].Time > merged[j].Time
+	})
+	r.mu.RLock()
+	stats := r.statsLocked(rt)
+	r.mu.RUnlock()
+	return paginate(filterEntries(merged, f), f, stats)
+}
+
+func entryKey(e Entry) string {
+	return fmt.Sprintf("%d|%s|%s", e.ID, e.Time, e.QName)
+}
+
+func filterEntries(entries []Entry, f Filter) []Entry {
 	qName := strings.ToLower(strings.TrimSpace(f.QName))
 	client := strings.ToLower(strings.TrimSpace(f.Client))
 	qType := NormalizeQTypeFilter(f.QType)
 	rcode := strings.ToUpper(strings.TrimSpace(f.Rcode))
 	keyword := strings.ToLower(strings.TrimSpace(f.Keyword))
-
-	matched := make([]Entry, 0, min(r.count, 64))
-	for k := r.count; k > 0; k-- {
-		e := r.buf[(r.head+k-1)%len(r.buf)]
+	matched := make([]Entry, 0, min(len(entries), 64))
+	for _, e := range entries {
 		if qName != "" && !strings.Contains(strings.ToLower(e.QName), qName) {
 			continue
 		}
@@ -504,7 +627,10 @@ func (r *Recorder) Query(f Filter) QueryResult {
 		}
 		matched = append(matched, e)
 	}
+	return matched
+}
 
+func paginate(matched []Entry, f Filter, stats Stats) QueryResult {
 	page := f.Page
 	if page < 1 {
 		page = 1
@@ -516,18 +642,14 @@ func (r *Recorder) Query(f Filter) QueryResult {
 	if pageSize > MaxPageSize {
 		pageSize = MaxPageSize
 	}
-	start := (page - 1) * pageSize
-	if start > len(matched) {
-		start = len(matched)
-	}
+	start := min((page-1)*pageSize, len(matched))
 	end := min(start+pageSize, len(matched))
-	out := append([]Entry{}, matched[start:end]...)
 	return QueryResult{
-		Entries:  out,
+		Entries:  append([]Entry{}, matched[start:end]...),
 		Total:    len(matched),
 		Page:     page,
 		PageSize: pageSize,
-		Stats:    r.statsLocked(cfg),
+		Stats:    stats,
 	}
 }
 
@@ -535,20 +657,25 @@ func (r *Recorder) Query(f Filter) QueryResult {
 func (r *Recorder) Stats() Stats {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.statsLocked(r.rt.Load().(runtimeConfig).cfg)
+	return r.statsLocked(r.rt.Load().(runtimeConfig))
 }
 
-func (r *Recorder) statsLocked(cfg Config) Stats {
+func (r *Recorder) statsLocked(rt runtimeConfig) Stats {
+	cfg := rt.cfg
 	s := Stats{
-		Enabled:    cfg.Enable,
-		Buffered:   r.count,
-		MaxEntries: cfg.MaxEntries,
-		Total:      r.total,
-		CacheHits:  r.cacheHits,
+		Enabled:     cfg.Enable,
+		Buffered:    r.count,
+		MaxEntries:  cfg.MaxEntries,
+		Total:       r.total,
+		CacheHits:   r.cacheHits,
+		DiskEnabled: r.disk.Load() != nil,
 	}
 	if r.total > 0 {
 		s.CacheHitRate = float64(r.cacheHits) / float64(r.total)
 		s.AvgElapsedMS = roundMS(r.elapsedSum / float64(r.total))
+	}
+	if rt.diskDir != "" {
+		s.DiskFiles, s.DiskBytes = diskStats(rt.diskDir)
 	}
 	return s
 }

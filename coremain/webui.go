@@ -77,9 +77,25 @@ func (m *Mosdns) initWebUI(cfg WebUIConfig) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	if cfg.QueryLog.Enable && cfg.QueryLog.Persist.Enable {
+		workDir, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("failed to get working directory: %w", err)
+		}
+		dir, err := safeConfigPath(workDir, cfg.QueryLog.Persist.Dir)
+		if err != nil {
+			return fmt.Errorf("webui.query_log.persist.dir %q: %w", cfg.QueryLog.Persist.Dir, err)
+		}
+		cfg.QueryLog.PersistDir = dir
+	}
 	if err := querylog.Global().Configure(cfg.QueryLog); err != nil {
 		return err
 	}
+	m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+		defer done()
+		<-closeSignal
+		querylog.Global().Stop()
+	})
 
 	// Bind synchronously so a bad listen address fails startup immediately.
 	l, err := net.Listen("tcp", cfg.Listen)

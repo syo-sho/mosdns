@@ -34,6 +34,13 @@ const sseHeartbeat = 15 * time.Second
 // handleGetQueries serves GET /api/v1/queries with pagination and filters.
 func (a *webuiAPI) handleGetQueries(w http.ResponseWriter, req *http.Request) {
 	q := req.URL.Query()
+	source := q.Get("source")
+	switch source {
+	case "", "memory", "disk", "all":
+	default:
+		writeWebUIJSONError(w, http.StatusBadRequest, "invalid_source", "source must be memory, disk or all")
+		return
+	}
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("page_size"))
 	res := querylog.Global().Query(querylog.Filter{
@@ -42,6 +49,7 @@ func (a *webuiAPI) handleGetQueries(w http.ResponseWriter, req *http.Request) {
 		QType:    q.Get("type"),
 		Rcode:    q.Get("rcode"),
 		Keyword:  q.Get("q"),
+		Source:   source,
 		Page:     page,
 		PageSize: pageSize,
 	})

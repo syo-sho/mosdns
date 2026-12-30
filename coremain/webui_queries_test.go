@@ -25,12 +25,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/querylog"
+	"github.com/IrineSistiana/mosdns/v5/pkg/safe_close"
 	"github.com/miekg/dns"
 )
 
@@ -180,6 +184,101 @@ func TestQueryAPIFilterCompat(t *testing.T) {
 		if r.Total != tc.want {
 			t.Errorf("%s: total = %d, want %d", tc.url, r.Total, tc.want)
 		}
+	}
+}
+
+func TestPersistDirPathValidation(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlink creation unsupported: %v", err)
+	}
+	for _, rel := range []string{
+		"../outside",
+		"logs/../../outside",
+		"/etc/query_logs",
+		`C:\Windows\query_logs`,
+		"escape",
+		"escape/subdir",
+		".git/logs",
+	} {
+		if _, err := safeConfigPath(root, rel); err == nil {
+			t.Errorf("safeConfigPath(%q) unexpectedly succeeded", rel)
+		}
+	}
+	if _, err := safeConfigPath(root, "query_logs"); err != nil {
+		t.Fatalf("safeConfigPath(query_logs) failed: %v", err)
+	}
+
+	// initWebUI must reject escaping persist dirs before starting a listener.
+	m := &Mosdns{logger: mlog.Nop(), sc: safe_close.NewSafeClose(), cfg: &Config{}}
+	cfg := WebUIConfig{
+		Enable: true,
+		Listen: "127.0.0.1:0",
+		QueryLog: querylog.Config{
+			Enable: true,
+			Persist: querylog.PersistConfig{
+				Enable:          true,
+				Dir:             "../outside",
+				MaxSizeMB:       1,
+				MaxFileMB:       1,
+				FlushIntervalMS: 50,
+				BatchSize:       1,
+			},
+		},
+	}
+	if err := m.initWebUI(cfg); err == nil || !strings.Contains(err.Error(), "persist.dir") {
+		t.Fatalf("initWebUI expected persist.dir error, got %v", err)
+	}
+}
+
+func TestQueryAPISource(t *testing.T) {
+	dir := t.TempDir()
+	cfg := querylog.Config{
+		Enable:     true,
+		MaxEntries: 100,
+		Persist: querylog.PersistConfig{
+			Enable:          true,
+			Dir:             dir,
+			MaxSizeMB:       1,
+			MaxFileMB:       1,
+			FlushIntervalMS: 50,
+			BatchSize:       1,
+		},
+		PersistDir: dir,
+	}
+	if err := querylog.Global().Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = querylog.Global().Configure(querylog.Config{}) })
+
+	querylog.Global().Record(querylog.Record{
+		ClientIP: netip.MustParseAddr("10.0.0.1"), Protocol: "udp",
+		QName: "source.example.com", QType: dns.TypeA, Rcode: dns.RcodeSuccess,
+	})
+	for i := 0; i < 40; i++ {
+		if s := querylog.Global().Stats(); s.DiskFiles > 0 && s.DiskBytes > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	api := newTestWebuiAPI(t)
+	for _, source := range []string{"", "memory", "disk", "all"} {
+		w := httptest.NewRecorder()
+		api.handleGetQueries(w, httptest.NewRequest(http.MethodGet, "/api/v1/queries?source="+source, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("source=%q status = %d", source, w.Code)
+		}
+		var r querylog.QueryResult
+		decodeJSONBody(t, w, &r)
+		if r.Total != 1 || len(r.Entries) != 1 || r.Entries[0].QName != "source.example.com" {
+			t.Fatalf("source=%q result = %+v", source, r)
+		}
+	}
+	w := httptest.NewRecorder()
+	api.handleGetQueries(w, httptest.NewRequest(http.MethodGet, "/api/v1/queries?source=invalid", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid source status = %d, want 400", w.Code)
 	}
 }
 
