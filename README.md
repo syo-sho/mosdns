@@ -17,6 +17,9 @@ webui:
   allow_write_config: false       # 是否允许页面保存/回滚配置
   history_backups: 5              # 备份轮转数量（0..100）
   # 非本机监听必须配置 basic_auth_user/basic_auth_password 或 token
+  # basic_auth_user: "admin"
+  # basic_auth_password: "change-me"
+  # token: "long-random-token"
   query_log:
     enable: true
     max_entries: 5000             # 内存环形缓冲上限（0..100000，超出丢弃最旧）
