@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mosdns Web UI</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">mosdns <span class="badge">Web UI</span></div>
+    <div class="auth-box">
+      <label for="tokenInput">Bearer Token</label>
+      <input id="tokenInput" type="password" placeholder="仅 Token 认证时需要" autocomplete="off">
+      <button id="saveTokenBtn" type="button">应用</button>
+      <span id="authHint" class="muted"></span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="status" type="button">总览状态</button>
+    <button class="tab" data-tab="logs" type="button">日志查看</button>
+    <button class="tab" data-tab="config" type="button">配置编辑器</button>
+    <button class="tab" data-tab="dns" type="button">DNS 测试</button>
+    <button class="tab" data-tab="queries" type="button">DNS 请求</button>
+  </nav>
+
+  <main>
+    <section id="tab-status" class="panel active">
+      <div class="panel-head">
+        <h2>总览状态</h2>
+        <button id="refreshStatusBtn" type="button">刷新</button>
+      </div>
+      <div id="statusGrid" class="grid"></div>
+      <h3>监听信息</h3>
+      <div id="listenList" class="kv-list"></div>
+      <h3>DNS 服务</h3>
+      <table id="dnsServerTable" class="data-table">
+        <thead><tr><th>Tag</th><th>类型</th><th>监听地址</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="tab-logs" class="panel">
+      <div class="panel-head">
+        <h2>日志查看</h2>
+        <div class="controls">
+          <label for="logLevel">级别</label>
+          <select id="logLevel">
+            <option value="">全部</option>
+            <option value="DEBUG">DEBUG</option>
+            <option value="INFO">INFO</option>
+            <option value="WARN">WARN</option>
+            <option value="ERROR">ERROR</option>
+            <option value="DPANIC">DPANIC</option>
+            <option value="PANIC">PANIC</option>
+            <option value="FATAL">FATAL</option>
+          </select>
+          <label for="logTail">条数</label>
+          <input id="logTail" type="number" min="1" max="1000" value="100">
+          <label class="check"><input id="logAuto" type="checkbox"> 自动刷新</label>
+          <button id="refreshLogsBtn" type="button">刷新</button>
+        </div>
+      </div>
+      <p class="muted">日志输出已做基础敏感字段脱敏（密码、令牌、Authorization）。</p>
+      <div id="logRows" class="log-rows"></div>
+      <div id="logSummary" class="muted"></div>
+    </section>
+
+    <section id="tab-config" class="panel">
+      <div class="panel-head">
+        <h2>配置编辑器</h2>
+        <div class="controls">
+          <label for="configPath">文件（相对工作目录）</label>
+          <input id="configPath" type="text" value="config.yaml" size="28">
+          <button id="loadConfigBtn" type="button">读取</button>
+        </div>
+      </div>
+      <p class="warn" id="configWriteWarn">写入磁盘不会自动生效：mosdns v5 不支持无损热重载，请通过外部托管执行受控重启。</p>
+      <textarea id="configContent" spellcheck="false" placeholder="点击「读取」加载配置文件"></textarea>
+      <div class="controls">
+        <button id="validateConfigBtn" type="button">服务端校验</button>
+        <button id="saveConfigBtn" type="button" class="primary">保存（二次确认）</button>
+        <span id="configStatus" class="muted"></span>
+      </div>
+      <h3>备份与回滚</h3>
+      <div class="controls">
+        <label for="rollbackRev">备份版本</label>
+        <select id="rollbackRev"></select>
+        <button id="rollbackBtn" type="button">回滚（二次确认）</button>
+      </div>
+      <table id="backupTable" class="data-table">
+        <thead><tr><th>版本</th><th>大小</th><th>时间</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="tab-dns" class="panel">
+      <div class="panel-head">
+        <h2>DNS 测试</h2>
+      </div>
+      <div class="dns-form">
+        <label>域名 <input id="dnsDomain" type="text" placeholder="example.com" value="example.com"></label>
+        <label>记录类型 <select id="dnsType">
+          <option>A</option><option>AAAA</option><option>CNAME</option><option>MX</option>
+          <option>TXT</option><option>NS</option><option>PTR</option><option>SOA</option>
+          <option>SRV</option><option>CAA</option><option>ANY</option>
+        </select></label>
+        <label>超时 (ms) <input id="dnsTimeout" type="number" min="100" max="30000" value="5000"></label>
+        <label>插件 Tag <input id="dnsPlugin" type="text" placeholder="可选，如 forward_google"></label>
+        <label>指定上游地址 <input id="dnsUpstream" type="text" placeholder="可选，如 https://8.8.8.8/dns-query"></label>
+        <label>上游 Tag <input id="dnsUpstreamTag" type="text" placeholder="可选，需配合插件 Tag"></label>
+        <button id="dnsQueryBtn" type="button" class="primary">发送查询</button>
+      </div>
+      <p class="muted">未指定插件/上游时，使用主配置中首个 DNS 服务插件的 entry 链路。</p>
+      <div id="dnsResult" class="dns-result"></div>
+    </section>
+
+    <section id="tab-queries" class="panel">
+      <div class="panel-head">
+        <h2>DNS 请求</h2>
+        <div class="controls">
+          <label class="check"><input id="queryLive" type="checkbox" checked> 实时（暂停/跟随最新）</label>
+          <button id="refreshQueriesBtn" type="button">刷新</button>
+          <button id="clearQueriesBtn" type="button">清空</button>
+        </div>
+      </div>
+      <div class="controls query-filters">
+        <label for="querySearch">搜索（域名 / IP / 关键词）</label>
+        <input id="querySearch" type="text" placeholder="example.com 或 192.168.1" size="28">
+        <label for="queryType">类型</label>
+        <select id="queryType">
+          <option value="">全部</option>
+          <option>A</option><option>AAAA</option><option>CNAME</option><option>HTTPS</option>
+          <option>SVCB</option><option>MX</option><option>TXT</option><option>NS</option>
+          <option>PTR</option><option>SOA</option><option>SRV</option><option>CAA</option><option>ANY</option>
+        </select>
+        <label for="queryRcode">状态</label>
+        <select id="queryRcode">
+          <option value="">全部</option>
+          <option>NOERROR</option><option>NXDOMAIN</option><option>SERVFAIL</option>
+          <option>REFUSED</option><option>FORMERR</option><option>NOTIMP</option>
+        </select>
+      </div>
+      <div id="queryStats" class="grid query-stats"></div>
+      <p id="queryDisabledHint" class="warn hidden">查询记录未开启：在 webui.query_log 中设置 enable: true 后重启 mosdns。</p>
+      <div class="query-table-wrap">
+        <table id="queryTable" class="data-table query-table">
+          <thead><tr><th>时间</th><th>客户端</th><th>协议</th><th>域名</th><th>类型</th><th>状态</th><th>耗时</th><th>结果摘要</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div id="querySummary" class="muted"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <h3 id="confirmTitle">确认操作</h3>
+      <p id="confirmText"></p>
+      <div class="controls">
+        <button id="confirmCancelBtn" type="button">取消</button>
+        <button id="confirmOkBtn" type="button" class="primary">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

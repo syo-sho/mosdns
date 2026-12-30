@@ -31,6 +31,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/querylog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
@@ -234,6 +235,29 @@ func (f *Forward) Close() error {
 	return nil
 }
 
+// ExchangeWithUpstream sends q to a single configured upstream identified by
+// its config tag. It is used by the Web UI DNS test panel.
+func (f *Forward) ExchangeWithUpstream(ctx context.Context, q *dns.Msg, tag string) (*dns.Msg, error) {
+	uw, ok := f.tag2Upstream[tag]
+	if !ok {
+		return nil, fmt.Errorf("upstream tag %q not found in forward plugin", tag)
+	}
+	b, err := q.Pack()
+	if err != nil {
+		return nil, err
+	}
+	respBytes, err := uw.u.ExchangeContext(ctx, b)
+	if err != nil {
+		return nil, err
+	}
+	resp := new(dns.Msg)
+	if err := resp.Unpack(*respBytes); err != nil {
+		return nil, err
+	}
+	resp.Id = q.Id
+	return resp, nil
+}
+
 func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us []*upstreamWrapper) (*dns.Msg, error) {
 	if len(us) == 0 {
 		return nil, errors.New("no upstream to exchange")
@@ -254,10 +278,12 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	}
 
 	type res struct {
-		r   *dns.Msg
-		err error
+		r     *dns.Msg
+		err   error
+		upTag string
 	}
 
+	start := time.Now()
 	resChan := make(chan res)
 	done := make(chan struct{})
 	defer close(done)
@@ -293,7 +319,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 				}
 			}
 			select {
-			case resChan <- res{r: r, err: err}:
+			case resChan <- res{r: r, err: err, upTag: u.cfg.Tag}:
 			case <-done:
 			}
 		}(qCtx.Id(), qCtx.QQuestion())
@@ -311,6 +337,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			if i < concurrent-1 && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
 				continue
 			}
+			querylog.MarkUpstream(qCtx, res.upTag, float64(time.Since(start))/float64(time.Millisecond))
 			return r, nil
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)

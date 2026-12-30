@@ -22,6 +22,10 @@ type Handler interface {
 type QueryMeta struct {
 	FromUDP bool
 
+	// Protocol is the transport of the incoming query, e.g.
+	// udp, tcp, dot, doh, doq. Optional.
+	Protocol string
+
 	// Optional
 	ClientAddr netip.Addr
 	ServerName string

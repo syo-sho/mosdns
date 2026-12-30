@@ -25,6 +25,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/querylog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
@@ -60,6 +61,10 @@ type EntryHandlerOpts struct {
 	// QueryTimeout limits the timeout value of each query.
 	// Default is defaultQueryTimeout.
 	QueryTimeout time.Duration
+
+	// QueryRecorder, if set, receives one record per handled query.
+	// It must be non-blocking.
+	QueryRecorder func(querylog.Record)
 }
 
 func (opts *EntryHandlerOpts) init() {
@@ -127,11 +132,49 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 	}
 
 	payload, err := packMsgPayload(resp)
+	var recordErr string
 	if err != nil {
+		recordErr = err.Error()
 		h.opts.Logger.Error("internal err: failed to pack resp msg", qCtx.InfoField(), zap.Error(err))
+	}
+	if rec := h.opts.QueryRecorder; rec != nil {
+		answers := make([]string, 0, len(resp.Answer))
+		for _, rr := range resp.Answer {
+			answers = append(answers, rr.String())
+		}
+		protocol := serverMeta.Protocol
+		if protocol == "" {
+			protocol = inferProtocol(serverMeta)
+		}
+		rec(querylog.Record{
+			ClientIP: serverMeta.ClientAddr,
+			Protocol: protocol,
+			QName:    qCtx.QQuestion().Name,
+			QType:    qCtx.QQuestion().Qtype,
+			Rcode:    resp.Rcode,
+			Elapsed:  time.Since(qCtx.StartTime()),
+			Answers:  answers,
+			Error:    recordErr,
+			Meta:     querylog.CurrentMeta(qCtx),
+		})
+	}
+	if err != nil {
 		return nil
 	}
 	return payload
+}
+
+func inferProtocol(meta server.QueryMeta) string {
+	switch {
+	case meta.FromUDP:
+		return "udp"
+	case meta.UrlPath != "":
+		return "doh"
+	case meta.ServerName != "":
+		return "dot"
+	default:
+		return "tcp"
+	}
 }
 
 // opt can be nil.

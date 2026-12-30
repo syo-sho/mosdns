@@ -110,6 +110,7 @@ func (m *Mosdns) newPlugin(c PluginConfig) error {
 		}
 	}
 
+	m.pluginConfigs = append(m.pluginConfigs, c)
 	m.logger.Info("loading plugin", zap.String("tag", c.Tag), zap.String("type", c.Type))
 	p, err := typeInfo.NewPlugin(NewBP(c.Tag, m), args)
 	if err != nil {

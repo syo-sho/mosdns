@@ -39,7 +39,7 @@ type LogConfig struct {
 }
 
 var (
-	stderr = zapcore.Lock(os.Stderr)
+	stderr = &captureSyncer{zapcore.Lock(os.Stderr)}
 	lvl    = zap.NewAtomicLevelAt(zap.InfoLevel)
 	l      = zap.New(zapcore.NewCore(zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()), stderr, lvl))
 	s      = l.Sugar()
@@ -64,6 +64,9 @@ func NewLogger(lc LogConfig) (*zap.Logger, error) {
 		out = stderr
 	}
 
+	if _, ok := out.(*captureSyncer); !ok {
+		out = &captureSyncer{out}
+	}
 	if lc.Production {
 		return zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), out, lvl)), nil
 	}

@@ -23,6 +23,7 @@ import (
 	"context"
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/querylog"
 )
 
 const PluginType = "sequence"
@@ -40,6 +41,7 @@ func init() {
 }
 
 type Sequence struct {
+	tag              string
 	chain            []*ChainNode
 	anonymousPlugins []any
 }
@@ -54,7 +56,11 @@ func (s *Sequence) Close() error {
 type Args = []RuleArgs
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	return NewSequence(bp, *args.(*Args))
+	s, err := NewSequence(bp, *args.(*Args))
+	if err == nil {
+		s.tag = bp.Tag()
+	}
+	return s, err
 }
 
 func NewSequence(bq BQ, ra []RuleArgs) (*Sequence, error) {
@@ -72,6 +78,7 @@ func NewSequence(bq BQ, ra []RuleArgs) (*Sequence, error) {
 }
 
 func (s *Sequence) Exec(ctx context.Context, qCtx *query_context.Context) error {
+	querylog.MarkSequence(qCtx, s.tag)
 	walker := NewChainWalker(s.chain, nil)
 	return walker.ExecNext(ctx, qCtx)
 }

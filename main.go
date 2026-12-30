@@ -34,6 +34,7 @@ var (
 )
 
 func init() {
+	coremain.Version = version
 	coremain.AddSubCmd(&cobra.Command{
 		Use:   "version",
 		Short: "Print out version info and exit.",

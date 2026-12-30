@@ -33,13 +33,22 @@ import (
 	"io"
 	"net/http"
 	"net/http/pprof"
+	"time"
 )
+
+// Version is set from main.version at startup.
+var Version = "dev/unknown"
+
+// processStartTime records when this process started.
+var processStartTime = time.Now()
 
 type Mosdns struct {
 	logger *zap.Logger // non-nil logger.
 
-	// Plugins
-	plugins map[string]any
+	cfg           *Config
+	mainCfgFile   string
+	pluginConfigs []PluginConfig
+	plugins       map[string]any
 
 	httpMux    *chi.Mux
 	metricsReg *prometheus.Registry
@@ -56,6 +65,7 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 
 	m := &Mosdns{
 		logger:     lg,
+		cfg:        cfg,
 		plugins:    make(map[string]any),
 		httpMux:    chi.NewRouter(),
 		metricsReg: newMetricsReg(),
@@ -119,6 +129,13 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 	}
 	m.logger.Info("all plugins are loaded")
 
+	// Web UI is optional and starts after all plugins are loaded.
+	if err := m.initWebUI(cfg.WebUI); err != nil {
+		m.sc.SendCloseSignal(err)
+		_ = m.sc.WaitClosed()
+		return nil, err
+	}
+
 	return m, nil
 }
 
@@ -131,6 +148,11 @@ func NewTestMosdnsWithPlugins(p map[string]any) *Mosdns {
 		metricsReg: newMetricsReg(),
 		sc:         safe_close.NewSafeClose(),
 	}
+}
+
+// SetMainConfigFile records the main config file used at startup.
+func (m *Mosdns) SetMainConfigFile(path string) {
+	m.mainCfgFile = path
 }
 
 func (m *Mosdns) GetSafeClose() *safe_close.SafeClose {
