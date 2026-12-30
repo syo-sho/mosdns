@@ -247,3 +247,79 @@ func TestPersistDegradesWhenDirUnwritable(t *testing.T) {
 		t.Fatalf("memory-only fallback failed: %+v", r.Stats())
 	}
 }
+
+func TestPersistRestartAndClear(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enable:     true,
+		MaxEntries: 100,
+		Persist: PersistConfig{
+			Enable:          true,
+			Dir:             dir,
+			MaxSizeMB:       1,
+			MaxFileMB:       1,
+			FlushIntervalMS: 50,
+			BatchSize:       1,
+		},
+		PersistDir: dir,
+	}
+	first := NewRecorder()
+	if err := first.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	first.Record(Record{QName: "old.example.com", QType: dns.TypeA, Rcode: dns.RcodeSuccess})
+	waitForDiskEntries(t, dir, 1)
+	first.Stop()
+
+	// Simulate restart: a fresh recorder on the same persist directory.
+	second := NewRecorder()
+	if err := second.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer second.Stop()
+	if got := second.Query(Filter{Source: "all"}).Total; got != 1 {
+		t.Fatalf("after restart source=all total = %d, want 1", got)
+	}
+	if got := second.Query(Filter{Source: "disk"}).Total; got != 1 {
+		t.Fatalf("after restart source=disk total = %d, want 1", got)
+	}
+	second.Record(Record{QName: "new.example.com", QType: dns.TypeA, Rcode: dns.RcodeSuccess})
+	waitForDiskEntries(t, dir, 2)
+	res := second.Query(Filter{Source: "all"})
+	if res.Total != 2 {
+		t.Fatalf("after append source=all total = %d, want 2", res.Total)
+	}
+	if len(res.Entries) != 2 || res.Entries[0].QName != "new.example.com" {
+		t.Fatalf("after restart newest entry should be first, got %+v", res.Entries)
+	}
+
+	// Clear must empty both the memory ring and the persisted files.
+	second.Clear()
+	if got := second.Query(Filter{Source: "all"}).Total; got != 0 {
+		t.Fatalf("after clear source=all total = %d, want 0", got)
+	}
+	if got := second.Query(Filter{Source: "disk"}).Total; got != 0 {
+		t.Fatalf("after clear source=disk total = %d, want 0", got)
+	}
+	_, total := listDiskFiles(dir)
+	if total != 0 {
+		t.Fatalf("after clear disk bytes = %d, want 0", total)
+	}
+	second.Record(Record{QName: "after-clear.example.com", QType: dns.TypeA, Rcode: dns.RcodeSuccess})
+	waitForDiskEntries(t, dir, 1)
+	if got := second.Query(Filter{Source: "disk"}).Total; got != 1 {
+		t.Fatalf("after clear+record source=disk total = %d, want 1", got)
+	}
+}
+
+func waitForDiskEntries(t *testing.T, dir string, want int) {
+	t.Helper()
+	for i := 0; i < 60; i++ {
+		entries, _, _ := readDiskEntries(dir)
+		if len(entries) >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("disk entries did not reach %d", want)
+}

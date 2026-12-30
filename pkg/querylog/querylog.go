@@ -586,11 +586,18 @@ func (r *Recorder) queryAll(f Filter, rt runtimeConfig) QueryResult {
 			merged = append(merged, e)
 		}
 	}
+	// Sort by real timestamp first: IDs restart from 1 after a process restart
+	// and collide with IDs persisted before the restart.
 	sort.SliceStable(merged, func(i, j int) bool {
-		if merged[i].ID != merged[j].ID {
-			return merged[i].ID > merged[j].ID
+		ti, erri := time.Parse(time.RFC3339Nano, merged[i].Time)
+		tj, errj := time.Parse(time.RFC3339Nano, merged[j].Time)
+		if erri == nil && errj == nil && !ti.Equal(tj) {
+			return ti.After(tj)
 		}
-		return merged[i].Time > merged[j].Time
+		if merged[i].Time != merged[j].Time {
+			return merged[i].Time > merged[j].Time
+		}
+		return merged[i].ID > merged[j].ID
 	})
 	r.mu.RLock()
 	stats := r.statsLocked(rt)
@@ -680,7 +687,7 @@ func (r *Recorder) statsLocked(rt runtimeConfig) Stats {
 	return s
 }
 
-// Clear empties the ring buffer and resets counters.
+// Clear empties the ring buffer, resets counters and clears persisted files.
 func (r *Recorder) Clear() {
 	r.mu.Lock()
 	r.buf = nil
@@ -690,6 +697,9 @@ func (r *Recorder) Clear() {
 	r.cacheHits = 0
 	r.elapsedSum = 0
 	r.mu.Unlock()
+	if dw := r.disk.Load(); dw != nil {
+		dw.clear()
+	}
 }
 
 // Subscribe registers a live SSE subscriber. The channel is buffered and

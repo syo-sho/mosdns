@@ -40,6 +40,6 @@ webui:
 
 在 `pkg/server_handler.EntryHandler.Handle` 出口非阻塞采集（UDP/TCP/DoT/DoH/DoQ，DNS 测试面板不入库），内存环形缓冲 + SSE 扇出，通道满即丢弃，不阻塞 DNS 路径。表格采用紧凑固定布局：协议徽标并入客户端列，类型 `A→4`/`AAAA→6`，状态显示 RCODE 数字码（`0..5`，其余原样），点击行展开完整应答、链路与耗时拆解；筛选同时兼容代码与名称。
 
-`GET /api/v1/queries` 支持 `qname`/`client`/`type`/`rcode`/`q`/`page`/`page_size` 与 `source=memory|disk|all`（默认 `memory`）；`GET /api/v1/queries/stream` 推送 SSE；`DELETE /api/v1/queries` 或 `POST /api/v1/queries/clear` 清空缓冲。
+`GET /api/v1/queries` 支持 `qname`/`client`/`type`/`rcode`/`q`/`page`/`page_size` 与 `source=memory|disk|all`（默认 `memory`）；`GET /api/v1/queries/stream` 推送 SSE；`DELETE /api/v1/queries` 或 `POST /api/v1/queries/clear` 清空内存缓冲与磁盘记录；Web UI 默认以 `source=all` 加载，重启后仍能显示历史记录。
 
 启用 `query_log.persist` 后经带缓冲 channel 异步追加 JSONL（满队列丢弃）：`dir` 限制在 `-d` 工作目录内并防符号链接逃逸，不可写时告警并降级纯内存；单文件达 `max_file_mb` 轮转，目录超 `max_size_mb` 时按最旧文件删至 90% 阈值以下，退出时排空并关闭文件。

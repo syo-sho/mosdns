@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
@@ -114,6 +115,7 @@ type diskWriter struct {
 	stopCh       chan struct{}
 	doneCh       chan struct{}
 	onDegrade    func()
+	clearSeq     atomic.Uint64 // incremented by clear() to invalidate queued/buffered events
 
 	mu        sync.Mutex // protects file writes, rotation and cleanup
 	file      *os.File
@@ -183,6 +185,33 @@ func (dw *diskWriter) Stop() {
 	}
 }
 
+// clear removes all persisted query log files, resets the active file and
+// invalidates any events still queued or buffered in the writer goroutine.
+func (dw *diskWriter) clear() {
+	dw.mu.Lock()
+	defer dw.mu.Unlock()
+	dw.clearSeq.Add(1)
+	for {
+		select {
+		case <-dw.ch:
+		default:
+			goto drained
+		}
+	}
+drained:
+	if dw.file != nil {
+		_ = dw.file.Close()
+		dw.file = nil
+	}
+	files, _ := listDiskFiles(dw.dir)
+	for _, f := range files {
+		_ = os.Remove(filepath.Join(dw.dir, f.name))
+	}
+	dw.size = 0
+	dw.rotations = 0
+	_ = dw.openActive()
+}
+
 func (dw *diskWriter) run() {
 	defer func() {
 		dw.mu.Lock()
@@ -196,7 +225,13 @@ func (dw *diskWriter) run() {
 	ticker := time.NewTicker(dw.flushEvery)
 	defer ticker.Stop()
 	buf := make([]Entry, 0, dw.batchSize)
+	localSeq := dw.clearSeq.Load()
 	flush := func() {
+		if seq := dw.clearSeq.Load(); seq != localSeq {
+			localSeq = seq
+			buf = buf[:0]
+			return
+		}
 		if len(buf) == 0 {
 			return
 		}
@@ -214,6 +249,10 @@ func (dw *diskWriter) run() {
 			for {
 				select {
 				case e := <-dw.ch:
+					if seq := dw.clearSeq.Load(); seq != localSeq {
+						localSeq = seq
+						buf = buf[:0]
+					}
 					buf = append(buf, e)
 				default:
 					flush()
@@ -224,6 +263,10 @@ func (dw *diskWriter) run() {
 				}
 			}
 		case e := <-dw.ch:
+			if seq := dw.clearSeq.Load(); seq != localSeq {
+				localSeq = seq
+				buf = buf[:0]
+			}
 			buf = append(buf, e)
 			if len(buf) >= dw.batchSize {
 				flush()

@@ -411,6 +411,7 @@ function renderQueryTable() {
 async function loadQueries() {
   try {
     const p = queryFilterParams();
+    p.set("source", "all");
     p.set("page", "1");
     p.set("page_size", String(maxQueryRows));
     const res = await api("/queries?" + p.toString());
@@ -461,7 +462,7 @@ function startQueryStream() {
           try {
             const obj = JSON.parse(data);
             if (eventName === "stats") renderQueryStats(obj);
-            else if (eventName === "query" && queryMatches(obj)) {
+            else if (eventName === "query" && queryMatches(obj) && !queryEntries.some((e) => e.id === obj.id)) {
               queryEntries.unshift(obj);
               if (queryEntries.length > maxQueryRows) queryEntries.length = maxQueryRows;
               renderQueryTable();
@@ -483,7 +484,7 @@ function scheduleQueryRefresh() {
 async function clearQueries() {
   const ok = await confirmDialog(
     "确认清空查询记录",
-    "将清空内存中的 DNS 请求记录与统计计数（不影响磁盘配置）。此操作不可撤销。"
+    "将清空内存与磁盘中的 DNS 请求记录与统计计数。此操作不可撤销。"
   );
   if (!ok) return;
   try {
