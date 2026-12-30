@@ -20,6 +20,7 @@
 package coremain
 
 import (
+	"embed"
 	"fmt"
 	"net"
 	"net/http"
@@ -30,6 +31,22 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 )
+
+//go:embed webui_assets/*
+var webuiAssets embed.FS
+
+func serveWebUIAsset(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		data, err := webuiAssets.ReadFile("webui_assets/" + name)
+		if err != nil {
+			writeWebUIJSONError(w, http.StatusInternalServerError, "asset_missing", "embedded UI asset not found")
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(data)
+	}
+}
 
 // newWebUIRouter builds the chi router for the Web UI, with security headers,
 // authentication and unified JSON error handlers applied to all routes.

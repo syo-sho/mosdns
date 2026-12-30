@@ -21,20 +21,26 @@ package coremain
 
 import (
 	"bytes"
+	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
+	"github.com/IrineSistiana/mosdns/v5/pkg/querylog"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/miekg/dns"
 	"github.com/spf13/viper"
@@ -676,4 +682,278 @@ func listBackups(path string, max int) []webuiBackupInfo {
 		})
 	}
 	return out
+}
+
+// webuiErrorResponse is the unified JSON error body for the Web UI.
+type webuiErrorResponse struct {
+	Error           string `json:"error"`
+	Code            string `json:"code"`
+	Hint            string `json:"hint,omitempty"`
+	RestartRequired bool   `json:"restart_required,omitempty"`
+}
+
+func writeWebUIJSON(w http.ResponseWriter, status int, v any) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeWebUIJSONError(w http.ResponseWriter, status int, code, message string) {
+	writeWebUIJSON(w, status, webuiErrorResponse{Error: message, Code: code})
+}
+
+// webuiSecurityHeaders applies hardening headers to every Web UI response.
+func webuiSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Del("Server")
+		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-store")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		if r.TLS != nil {
+			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// webuiAuthMiddleware enforces the Web UI access policy.
+//
+// When credentials are configured, both local and remote clients must
+// authenticate with either HTTP Basic Auth or a Bearer token. Otherwise, only
+// loopback clients are allowed. X-Forwarded-For and similar headers are never
+// trusted for granting access.
+func webuiAuthMiddleware(cfg WebUIConfig) func(http.Handler) http.Handler {
+	authEnabled := cfg.HasAuth()
+	challenge := webuiAuthChallenge(cfg)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !authEnabled {
+				if !webuiIsLocalClient(r) {
+					writeWebUIJSONError(w, http.StatusForbidden, "remote_access_denied", "remote access requires authentication")
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			if webuiCheckAuth(r, cfg) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", challenge)
+			writeWebUIJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		})
+	}
+}
+
+func webuiAuthChallenge(cfg WebUIConfig) string {
+	var schemes []string
+	if cfg.hasBasicAuth() {
+		schemes = append(schemes, `Basic realm="mosdns webui"`)
+	}
+	if len(cfg.Token) > 0 {
+		schemes = append(schemes, `Bearer realm="mosdns webui"`)
+	}
+	return strings.Join(schemes, ", ")
+}
+
+func webuiCheckAuth(r *http.Request, cfg WebUIConfig) bool {
+	if cfg.hasBasicAuth() {
+		user, pass, ok := r.BasicAuth()
+		if ok {
+			userOK := subtle.ConstantTimeCompare([]byte(user), []byte(cfg.BasicAuthUser)) == 1
+			passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(cfg.BasicAuthPassword)) == 1
+			if userOK && passOK {
+				return true
+			}
+		}
+	}
+	if len(cfg.Token) > 0 {
+		const prefix = "Bearer "
+		header := r.Header.Get("Authorization")
+		if len(header) > len(prefix) && strings.EqualFold(header[:len(prefix)], prefix) {
+			token := strings.TrimSpace(header[len(prefix):])
+			if subtle.ConstantTimeCompare([]byte(token), []byte(cfg.Token)) == 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// webuiIsLocalClient derives the client address solely from RemoteAddr.
+// Unix domain socket requests ("@") are considered local.
+func webuiIsLocalClient(r *http.Request) bool {
+	if strings.HasPrefix(r.RemoteAddr, "@") {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+// DNSQueryRequest is a Web UI DNS test request.
+type DNSQueryRequest struct {
+	Domain      string
+	Type        string
+	Timeout     time.Duration
+	Plugin      string
+	Upstream    string
+	UpstreamTag string
+}
+
+// DNSQueryResult is a JSON-friendly DNS test response.
+type DNSQueryResult struct {
+	Domain     string   `json:"domain"`
+	QType      string   `json:"qtype"`
+	Plugin     string   `json:"plugin,omitempty"`
+	Upstream   string   `json:"upstream,omitempty"`
+	Rcode      string   `json:"rcode"`
+	RcodeValue int      `json:"rcode_value"`
+	Answers    []string `json:"answers"`
+	ElapsedMS  int64    `json:"elapsed_ms"`
+}
+
+// DNSQuerier executes DNS queries against the running mosdns instance.
+// Implemented by package plugin to avoid import cycles with coremain.
+type DNSQuerier interface {
+	Query(ctx context.Context, m *Mosdns, req DNSQueryRequest) (*DNSQueryResult, error)
+}
+
+var dnsQuerierRegistry struct {
+	sync.RWMutex
+	q DNSQuerier
+}
+
+// RegisterDNSQuerier installs the DNS query executor.
+func RegisterDNSQuerier(q DNSQuerier) {
+	dnsQuerierRegistry.Lock()
+	dnsQuerierRegistry.q = q
+	dnsQuerierRegistry.Unlock()
+}
+
+func getDNSQuerier() DNSQuerier {
+	dnsQuerierRegistry.RLock()
+	defer dnsQuerierRegistry.RUnlock()
+	return dnsQuerierRegistry.q
+}
+
+// DefaultEntryTag returns the entry plugin tag used by the first configured
+// DNS server (udp/tcp/http/quic), or an empty string if none is configured.
+func (m *Mosdns) DefaultEntryTag() string {
+	if m == nil {
+		return ""
+	}
+	for _, pc := range m.pluginConfigs {
+		switch pc.Type {
+		case "udp_server", "tcp_server", "http_server", "quic_server":
+			if args, ok := pc.Args.(map[string]any); ok {
+				if entry, _ := args["entry"].(string); entry != "" {
+					return entry
+				}
+			}
+		}
+	}
+	return ""
+}
+
+const sseHeartbeat = 15 * time.Second
+
+// handleGetQueries serves GET /api/v1/queries with pagination and filters.
+func (a *webuiAPI) handleGetQueries(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	source := q.Get("source")
+	switch source {
+	case "", "memory", "disk", "all":
+	default:
+		writeWebUIJSONError(w, http.StatusBadRequest, "invalid_source", "source must be memory, disk or all")
+		return
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	res := querylog.Global().Query(querylog.Filter{
+		QName:    q.Get("qname"),
+		Client:   q.Get("client"),
+		QType:    q.Get("type"),
+		Rcode:    q.Get("rcode"),
+		Keyword:  q.Get("q"),
+		Source:   source,
+		Page:     page,
+		PageSize: pageSize,
+	})
+	writeWebUIJSON(w, http.StatusOK, res)
+}
+
+// handleQueriesStream serves GET /api/v1/queries/stream as SSE.
+// Events: `query` (querylog.Entry), `stats` (querylog.Stats).
+func (a *webuiAPI) handleQueriesStream(w http.ResponseWriter, req *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeWebUIJSONError(w, http.StatusInternalServerError, "stream_unsupported", "streaming is not supported")
+		return
+	}
+	// Clear the server WriteTimeout so long-lived SSE connections are not cut off.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
+	id, ch := querylog.Global().Subscribe()
+	defer querylog.Global().Unsubscribe(id)
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, "event: stats\ndata: %s\n\n", marshalSSE(querylog.Global().Stats()))
+	flusher.Flush()
+
+	ticker := time.NewTicker(sseHeartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-req.Context().Done():
+			return
+		case e, open := <-ch:
+			if !open {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "event: query\ndata: %s\n\n", marshalSSE(e)); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := fmt.Fprintf(w, "event: stats\ndata: %s\n\n", marshalSSE(querylog.Global().Stats())); err != nil {
+				return
+			}
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		}
+	}
+}
+
+// handleClearQueries serves DELETE /api/v1/queries and POST /api/v1/queries/clear.
+func (a *webuiAPI) handleClearQueries(w http.ResponseWriter, req *http.Request) {
+	querylog.Global().Clear()
+	writeWebUIJSON(w, http.StatusOK, querylog.Global().Stats())
+}
+
+func marshalSSE(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
 }
