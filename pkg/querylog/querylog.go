@@ -25,6 +25,7 @@ package querylog
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,83 @@ const (
 )
 
 var metaKey = query_context.RegKey()
+
+// rcodeNameToCode maps standard DNS RCODE names to numeric codes.
+// Unknown codes are not mapped and are displayed as-is.
+var rcodeNameToCode = map[string]int{
+	"NOERROR":  0,
+	"FORMERR":  1,
+	"SERVFAIL": 2,
+	"NXDOMAIN": 3,
+	"NOTIMP":   4,
+	"REFUSED":  5,
+}
+
+// RCodeNameToCode returns the numeric code for a standard RCODE name.
+func RCodeNameToCode(name string) (int, bool) {
+	code, ok := rcodeNameToCode[strings.ToUpper(strings.TrimSpace(name))]
+	return code, ok
+}
+
+// RCodeDisplay returns the code and full name for a recorded entry.
+// Standard codes are shown as numbers; unknown codes keep their original name.
+func RCodeDisplay(e Entry) (string, string) {
+	name := strings.ToUpper(strings.TrimSpace(e.Rcode))
+	if code, ok := rcodeNameToCode[name]; ok {
+		return strconv.Itoa(code), name
+	}
+	if name == "" {
+		return strconv.Itoa(e.RcodeValue), fmt.Sprintf("RCODE%d", e.RcodeValue)
+	}
+	return name, name
+}
+
+// Compact QTYPE display codes used by the Web UI (A -> 4, AAAA -> 6).
+var (
+	qtypeCompactCodes = map[string]string{"A": "4", "AAAA": "6"}
+	qtypeCodeToName   = map[string]string{"4": "A", "6": "AAAA"}
+)
+
+// NormalizeQTypeFilter accepts either a compact display code (e.g. "4", "6")
+// or a type name (e.g. "A", "AAAA") and returns the canonical type name.
+func NormalizeQTypeFilter(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if name, ok := qtypeCodeToName[s]; ok {
+		return name
+	}
+	return s
+}
+
+// matchQType accepts the canonical name, a compact code or a case-insensitive name.
+func matchQType(e Entry, filter string) bool {
+	f := NormalizeQTypeFilter(filter)
+	if f == "" {
+		return true
+	}
+	if strings.EqualFold(e.QType, f) {
+		return true
+	}
+	code, ok := qtypeCompactCodes[strings.ToUpper(strings.TrimSpace(e.QType))]
+	return ok && code == strings.TrimSpace(filter)
+}
+
+// matchRCode accepts either the numeric code or the RCODE name.
+func matchRCode(e Entry, filter string) bool {
+	f := strings.ToUpper(strings.TrimSpace(filter))
+	if f == "" {
+		return true
+	}
+	if f == strings.ToUpper(strings.TrimSpace(e.Rcode)) {
+		return true
+	}
+	if code, err := strconv.Atoi(f); err == nil && code == e.RcodeValue {
+		return true
+	}
+	if code, ok := rcodeNameToCode[f]; ok && code == e.RcodeValue {
+		return true
+	}
+	return false
+}
 
 // Config controls query recording.
 type Config struct {
@@ -402,7 +480,7 @@ func (r *Recorder) Query(f Filter) QueryResult {
 
 	qName := strings.ToLower(strings.TrimSpace(f.QName))
 	client := strings.ToLower(strings.TrimSpace(f.Client))
-	qType := strings.ToUpper(strings.TrimSpace(f.QType))
+	qType := NormalizeQTypeFilter(f.QType)
 	rcode := strings.ToUpper(strings.TrimSpace(f.Rcode))
 	keyword := strings.ToLower(strings.TrimSpace(f.Keyword))
 
@@ -415,10 +493,10 @@ func (r *Recorder) Query(f Filter) QueryResult {
 		if client != "" && !strings.Contains(strings.ToLower(e.ClientIP), client) {
 			continue
 		}
-		if qType != "" && e.QType != qType {
+		if !matchQType(e, qType) {
 			continue
 		}
-		if rcode != "" && e.Rcode != rcode {
+		if !matchRCode(e, rcode) {
 			continue
 		}
 		if keyword != "" && !matchesKeyword(e, keyword) {
@@ -603,7 +681,9 @@ func buildSummary(cacheHit bool, sequence, upstream string, answers []string) st
 }
 
 func matchesKeyword(e Entry, kw string) bool {
-	if strings.Contains(strings.ToLower(e.QName), kw) ||
+	if matchRCode(e, kw) ||
+		(kw != "" && matchQType(e, kw)) ||
+		strings.Contains(strings.ToLower(e.QName), kw) ||
 		strings.Contains(strings.ToLower(e.ClientIP), kw) ||
 		strings.Contains(strings.ToLower(e.Summary), kw) ||
 		strings.Contains(strings.ToLower(e.Upstream), kw) ||

@@ -149,6 +149,40 @@ func (s *syncRecorder) Len() int {
 	return s.rec.Body.Len()
 }
 
+func TestQueryAPIFilterCompat(t *testing.T) {
+	enableTestQueryLog(t)
+	api := newTestWebuiAPI(t)
+	querylog.Global().Record(querylog.Record{
+		ClientIP: netip.MustParseAddr("10.1.1.1"), Protocol: "udp",
+		QName: "a.example.com", QType: dns.TypeA, Rcode: dns.RcodeSuccess,
+	})
+	querylog.Global().Record(querylog.Record{
+		ClientIP: netip.MustParseAddr("10.1.1.2"), Protocol: "udp",
+		QName: "b.example.com", QType: dns.TypeAAAA, Rcode: dns.RcodeNameError,
+	})
+	for _, tc := range []struct {
+		url  string
+		want int
+	}{
+		{"/api/v1/queries?type=4", 1},
+		{"/api/v1/queries?type=A", 1},
+		{"/api/v1/queries?type=6&rcode=3", 1},
+		{"/api/v1/queries?type=AAAA&rcode=NXDOMAIN", 1},
+		{"/api/v1/queries?rcode=0", 1},
+		{"/api/v1/queries?q=3", 1},
+		{"/api/v1/queries?q=NXDOMAIN", 1},
+		{"/api/v1/queries?q=6", 1},
+	} {
+		w := httptest.NewRecorder()
+		api.handleGetQueries(w, httptest.NewRequest(http.MethodGet, tc.url, nil))
+		var r querylog.QueryResult
+		decodeJSONBody(t, w, &r)
+		if r.Total != tc.want {
+			t.Errorf("%s: total = %d, want %d", tc.url, r.Total, tc.want)
+		}
+	}
+}
+
 func TestQueryStreamAPI(t *testing.T) {
 	enableTestQueryLog(t)
 	api := newTestWebuiAPI(t)

@@ -241,18 +241,108 @@ function queryFilterParams() {
   return p;
 }
 
+const rcodeNames = { 0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED" };
+const rcodeCodes = { NOERROR: 0, FORMERR: 1, SERVFAIL: 2, NXDOMAIN: 3, NOTIMP: 4, REFUSED: 5 };
+const qtypeCodes = { A: 4, AAAA: 6 };
+const qtypeByCode = { 4: "A", 6: "AAAA" };
+const protocolLabels = { udp: "UDP", tcp: "TCP", doh: "DoH", dot: "DoT", doq: "DoQ" };
+
+function rcodeInfo(e) {
+  const name = String(e.rcode || "").toUpperCase();
+  const known = rcodeCodes[name];
+  if (known !== undefined) return { cell: String(known), name: name, detail: known + " (" + name + ")" };
+  const v = e.rcode_value;
+  const label = name || (v != null ? "RCODE" + v : "");
+  return {
+    cell: label || "-",
+    name: label,
+    detail: (v != null && name) ? (v + " (" + name + ")") : label
+  };
+}
+
+function qtypeInfo(e) {
+  const t = String(e.qtype || "");
+  return qtypeCodes[t] !== undefined
+    ? { cell: String(qtypeCodes[t]), title: t }
+    : { cell: t, title: t };
+}
+
+function normalizeQTypeFilter(v) {
+  const s = String(v || "").trim().toUpperCase();
+  return qtypeByCode[s] || s;
+}
+
+function queryMatchesType(e, v) {
+  const s = String(v || "").trim();
+  if (!s) return true;
+  const normalized = normalizeQTypeFilter(s);
+  const t = String(e.qtype || "").toUpperCase();
+  if (t === normalized) return true;
+  if (/^\d+$/.test(s) && qtypeCodes[t] !== undefined) return String(qtypeCodes[t]) === s;
+  return false;
+}
+
+function queryMatchesRcode(e, v) {
+  const s = String(v || "").trim().toUpperCase();
+  if (!s) return true;
+  const info = rcodeInfo(e);
+  if (s === info.name || s === info.cell) return true;
+  if (/^\d+$/.test(s) && e.rcode_value != null && Number(e.rcode_value) === Number(s)) return true;
+  const named = rcodeCodes[s];
+  return named !== undefined && e.rcode_value != null && Number(e.rcode_value) === named;
+}
+
 function queryMatches(e) {
   const q = $("querySearch").value.trim().toLowerCase();
   const t = $("queryType").value;
   const r = $("queryRcode").value;
-  if (t && e.qtype !== t) return false;
-  if (r && e.rcode !== r) return false;
+  if (!queryMatchesType(e, t)) return false;
+  if (!queryMatchesRcode(e, r)) return false;
   if (q) {
+    if (queryMatchesType(e, q) || queryMatchesRcode(e, q)) return true;
     const blob = [e.qname, e.client_ip, e.summary, e.upstream, e.sequence, e.error || ""]
       .concat(e.answers || []).join(" ").toLowerCase();
     if (!blob.includes(q)) return false;
   }
   return true;
+}
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+
+function formatTimeShort(iso) {
+  const s = String(iso || "");
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})/);
+  if (!m) return s;
+  const now = new Date();
+  const sameDay = m[1] === String(now.getFullYear()) &&
+    m[2] === pad2(now.getMonth() + 1) && m[3] === pad2(now.getDate());
+  return sameDay
+    ? (m[4] + ":" + m[5] + ":" + m[6])
+    : (m[2] + "-" + m[3] + " " + m[4] + ":" + m[5] + ":" + m[6]);
+}
+
+function formatElapsed(ms) {
+  const v = Number(ms);
+  if (!isFinite(v) || v <= 0) return "0 ms";
+  if (v < 1) return "<1 ms";
+  return v.toFixed(1) + " ms";
+}
+
+function querySummaryText(e) {
+  const parts = [];
+  if (e.cache_hit) parts.push("缓存命中");
+  if (e.upstream) parts.push("↑" + e.upstream);
+  const highlights = [];
+  for (const rr of (e.answers || [])) {
+    const f = String(rr).split(/\s+/);
+    if (f.length < 5) continue;
+    const typ = f[3];
+    if (typ !== "A" && typ !== "AAAA" && typ !== "CNAME") continue;
+    const item = typ + ":" + f[4].replace(/\.$/, "");
+    if (!highlights.includes(item)) highlights.push(item);
+    if (highlights.length >= 2) break;
+  }
+  return parts.concat(highlights).join(" · ") || e.summary || "";
 }
 
 function renderQueryStats(stats) {
@@ -271,40 +361,47 @@ function renderQueryStats(stats) {
 function renderQueryTable() {
   const tbody = $("queryTable").querySelector("tbody");
   if (!queryEntries.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="muted">暂无匹配的 DNS 请求</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="muted">暂无匹配的 DNS 请求</td></tr>';
     $("querySummary").textContent = "显示 0 条";
     return;
   }
   let html = "";
   for (const e of queryEntries) {
+    const rc = rcodeInfo(e);
+    const qt = qtypeInfo(e);
+    const proto = protocolLabels[String(e.protocol || "").toLowerCase()] || (e.protocol || "-");
+    const summary = querySummaryText(e);
     html += '<tr class="query-row' + (queryExpandedId === e.id ? " expanded" : "") + '" data-id="' + esc(e.id) + '">' +
-      "<td>" + esc(e.time.replace("T", " ").replace(/\.\d+/, "")) + "</td>" +
-      "<td>" + esc(e.client_ip || "-") + "</td>" +
-      '<td><span class="protocol-tag">' + esc(e.protocol || "-") + "</span></td>" +
-      "<td>" + esc(e.qname || "-") + "</td>" +
-      "<td>" + esc(e.qtype) + "</td>" +
-      '<td class="rcode-' + esc(e.rcode) + '">' + esc(e.rcode) + "</td>" +
-      "<td>" + esc(e.elapsed_ms) + " ms</td>" +
-      "<td>" + esc(e.summary) + "</td></tr>";
+      '<td title="' + esc(e.time) + '">' + esc(formatTimeShort(e.time)) + "</td>" +
+      '<td><div class="query-client"><span class="query-client-ip">' + esc(e.client_ip || "-") +
+        '</span><span class="protocol-tag">' + esc(proto) + "</span></div></td>" +
+      '<td title="' + esc(e.qname || "-") + '">' + esc(e.qname || "-") + "</td>" +
+      '<td title="' + esc(qt.title) + '">' + esc(qt.cell) + "</td>" +
+      '<td class="query-rcode rcode-' + esc(rc.name) + '" title="' + esc(rc.name) + '">' + esc(rc.cell) + "</td>" +
+      '<td class="query-elapsed">' + esc(formatElapsed(e.elapsed_ms)) + "</td>" +
+      '<td class="query-summary-cell" title="' + esc(e.summary || summary) + '">' + esc(summary) + "</td></tr>";
     if (queryExpandedId === e.id) {
       const answers = (e.answers || []).length
         ? (e.answers || []).join("\n")
         : "(无 Answer 记录)";
+      const chain = [
+        e.sequence ? "sequence: " + e.sequence : "",
+        e.upstream ? "上游 Tag: " + e.upstream : "",
+        "缓存命中: " + (e.cache_hit ? "是" : "否"),
+        e.error ? "错误: " + e.error : ""
+      ].filter(Boolean).join(" · ");
       const detail =
-        "时间: " + e.time + "\n" +
-        "客户端: " + (e.client_ip || "-") + " (" + (e.protocol || "-") + ")\n" +
-        "查询: " + (e.qname || "-") + " " + e.qtype + "\n" +
-        "响应: " + e.rcode + " (" + e.rcode_value + ")\n" +
-        "缓存命中: " + (e.cache_hit ? "是" : "否") +
-        (e.sequence ? "\n命中的 sequence: " + e.sequence : "") +
-        (e.upstream ? "\n上游 Tag: " + e.upstream : "") +
-        (e.error ? "\n错误: " + e.error : "") + "\n" +
+        "原始时间: " + e.time + "\n" +
+        "客户端: " + (e.client_ip || "-") + " (" + proto + ")\n" +
+        "完整域名: " + (e.qname || "-") + " · 类型: " + qt.title + "\n" +
+        "状态: " + rc.detail + "\n" +
+        "链路: " + chain + "\n" +
         "耗时拆解 (ms): 总 " + e.elapsed_ms +
         " = cache " + (e.timing ? e.timing.cache_ms : 0) +
         " + upstream " + (e.timing ? e.timing.upstream_ms : 0) +
         " + 其他 " + (e.timing ? e.timing.entry_ms : 0) + "\n\n" +
         "完整应答记录:\n" + answers;
-      html += '<tr class="query-detail"><td colspan="8"><pre>' + esc(detail) + "</pre></td></tr>";
+      html += '<tr class="query-detail"><td colspan="7"><pre>' + esc(detail) + "</pre></td></tr>";
     }
   }
   tbody.innerHTML = html;

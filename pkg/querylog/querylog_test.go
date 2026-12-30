@@ -198,6 +198,83 @@ func TestSubscribeNonBlocking(t *testing.T) {
 	}
 }
 
+func TestRCODEMappingAndDisplay(t *testing.T) {
+	cases := []struct {
+		name string
+		code int
+		cell string
+	}{
+		{"NOERROR", 0, "0"},
+		{"FORMERR", 1, "1"},
+		{"SERVFAIL", 2, "2"},
+		{"NXDOMAIN", 3, "3"},
+		{"NOTIMP", 4, "4"},
+		{"REFUSED", 5, "5"},
+	}
+	for _, c := range cases {
+		got, ok := RCodeNameToCode(c.name)
+		if !ok || got != c.code {
+			t.Errorf("RCodeNameToCode(%q) = %d, %v; want %d", c.name, got, ok, c.code)
+		}
+		cell, title := RCodeDisplay(Entry{Rcode: c.name, RcodeValue: c.code})
+		if cell != c.cell || title != c.name {
+			t.Errorf("RCodeDisplay(%q) = %q, %q; want %q, %q", c.name, cell, title, c.cell, c.name)
+		}
+	}
+	if _, ok := RCodeNameToCode("YXDOMAIN"); ok {
+		t.Error("unknown RCODE should not be mapped")
+	}
+	cell, title := RCodeDisplay(Entry{Rcode: "YXDOMAIN", RcodeValue: 6})
+	if cell != "YXDOMAIN" || title != "YXDOMAIN" {
+		t.Fatalf("unknown RCODE display = %q, %q", cell, title)
+	}
+}
+
+func TestQTypeAndRCodeFilterCompat(t *testing.T) {
+	r := NewRecorder()
+	if err := r.Configure(Config{Enable: true, MaxEntries: 100}); err != nil {
+		t.Fatal(err)
+	}
+	recs := []Record{
+		testRecord("a.example.com", dns.TypeA, dns.RcodeSuccess, "10.1.1.1"),
+		testRecord("b.example.com", dns.TypeAAAA, dns.RcodeNameError, "10.1.1.2"),
+		testRecord("c.example.com", dns.TypeHTTPS, dns.RcodeServerFailure, "10.0.0.5"),
+		testRecord("d.example.com", dns.TypeTXT, dns.RcodeRefused, "10.0.0.7"),
+	}
+	for _, rec := range recs {
+		rec.Answers = []string{rec.QName + "\t10\tIN\tA\t1.1.1.1"}
+		r.Record(rec)
+	}
+	cases := []struct {
+		name   string
+		filter Filter
+		want   int
+	}{
+		{"type code A", Filter{QType: "4"}, 1},
+		{"type code AAAA", Filter{QType: "6"}, 1},
+		{"type name A", Filter{QType: "A"}, 1},
+		{"type lowercase", Filter{QType: "aaaa"}, 1},
+		{"type https name", Filter{QType: "HTTPS"}, 1},
+		{"type txt name", Filter{QType: "TXT"}, 1},
+		{"rcode code 0", Filter{Rcode: "0"}, 1},
+		{"rcode name NOERROR", Filter{Rcode: "NOERROR"}, 1},
+		{"rcode code 3", Filter{Rcode: "3"}, 1},
+		{"rcode name NXDOMAIN", Filter{Rcode: "NXDOMAIN"}, 1},
+		{"rcode lowercase refused", Filter{Rcode: "refused"}, 1},
+		{"rcode code 5", Filter{Rcode: "5"}, 1},
+		{"rcode code 2", Filter{Rcode: "2"}, 1},
+		{"keyword rcode code", Filter{Keyword: "3"}, 1},
+		{"keyword rcode name", Filter{Keyword: "NXDOMAIN"}, 1},
+		{"keyword type code", Filter{Keyword: "6"}, 1},
+		{"combined code filter", Filter{QType: "6", Rcode: "3"}, 1},
+	}
+	for _, c := range cases {
+		if got := r.Query(c.filter).Total; got != c.want {
+			t.Errorf("%s: total = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
 func TestDisabledRecorderNoOp(t *testing.T) {
 	r := NewRecorder()
 	r.Record(testRecord("a.example.com", dns.TypeA, dns.RcodeSuccess, "127.0.0.1"))
