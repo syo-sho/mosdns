@@ -73,9 +73,7 @@ webui:
   listen: "127.0.0.1:9090"
   basic_auth_user: "admin"
   basic_auth_password: "secret"
-  token: "test-token-value"
   allow_write_config: true
-  history_backups: 12
 `)
 	if err != nil {
 		t.Fatal(err)
@@ -88,9 +86,7 @@ webui:
 		Listen:            "127.0.0.1:9090",
 		BasicAuthUser:     "admin",
 		BasicAuthPassword: "secret",
-		Token:             "test-token-value",
 		AllowWriteConfig:  true,
-		HistoryBackups:    12,
 	}
 	if cfg.WebUI != want {
 		t.Fatalf("WebUI = %+v, want %+v", cfg.WebUI, want)
@@ -126,44 +122,31 @@ func TestWebUIConfigValidate(t *testing.T) {
 	}{
 		{
 			name: "disabled ignores invalid fields",
-			cfg:  WebUIConfig{Listen: "0.0.0.0:8080", HistoryBackups: -1},
-			want: WebUIConfig{Listen: "0.0.0.0:8080", HistoryBackups: -1},
+			cfg:  WebUIConfig{Listen: "0.0.0.0:8080", BasicAuthUser: "admin"},
+			want: WebUIConfig{Listen: "0.0.0.0:8080", BasicAuthUser: "admin"},
 		},
 		{
 			name: "defaults on loopback",
 			cfg:  WebUIConfig{Enable: true},
 			want: WebUIConfig{
-				Enable:         true,
-				Listen:         DefaultWebUIListen,
-				HistoryBackups: DefaultWebUIHistoryBackups,
+				Enable: true,
+				Listen: DefaultWebUIListen,
 			},
 		},
 		{
 			name: "ipv6 loopback without auth",
 			cfg:  WebUIConfig{Enable: true, Listen: "[::1]:8080"},
 			want: WebUIConfig{
-				Enable:         true,
-				Listen:         "[::1]:8080",
-				HistoryBackups: DefaultWebUIHistoryBackups,
+				Enable: true,
+				Listen: "[::1]:8080",
 			},
 		},
 		{
 			name: "localhost without auth",
 			cfg:  WebUIConfig{Enable: true, Listen: "LOCALHOST:8080"},
 			want: WebUIConfig{
-				Enable:         true,
-				Listen:         "LOCALHOST:8080",
-				HistoryBackups: DefaultWebUIHistoryBackups,
-			},
-		},
-		{
-			name: "non-loopback with token",
-			cfg:  WebUIConfig{Enable: true, Listen: "0.0.0.0:8080", Token: "s3cr3t-token"},
-			want: WebUIConfig{
-				Enable:         true,
-				Listen:         "0.0.0.0:8080",
-				Token:          "s3cr3t-token",
-				HistoryBackups: DefaultWebUIHistoryBackups,
+				Enable: true,
+				Listen: "LOCALHOST:8080",
 			},
 		},
 		{
@@ -179,18 +162,17 @@ func TestWebUIConfigValidate(t *testing.T) {
 				Listen:            "192.168.1.10:8080",
 				BasicAuthUser:     "admin",
 				BasicAuthPassword: "pass",
-				HistoryBackups:    DefaultWebUIHistoryBackups,
 			},
 		},
 		{
 			name:    "wildcard listen without auth",
 			cfg:     WebUIConfig{Enable: true, Listen: ":8080"},
-			wantErr: "requires basic auth or token",
+			wantErr: "requires basic auth",
 		},
 		{
 			name:    "lan listen without auth",
 			cfg:     WebUIConfig{Enable: true, Listen: "0.0.0.0:8080"},
-			wantErr: "requires basic auth or token",
+			wantErr: "requires basic auth",
 		},
 		{
 			name:    "missing port",
@@ -201,16 +183,6 @@ func TestWebUIConfigValidate(t *testing.T) {
 			name:    "half basic auth",
 			cfg:     WebUIConfig{Enable: true, BasicAuthUser: "admin"},
 			wantErr: "must be set together",
-		},
-		{
-			name:    "negative history backups",
-			cfg:     WebUIConfig{Enable: true, HistoryBackups: -1},
-			wantErr: "history_backups",
-		},
-		{
-			name:    "too many history backups",
-			cfg:     WebUIConfig{Enable: true, HistoryBackups: MaxWebUIHistoryBackups + 1},
-			wantErr: "history_backups",
 		},
 	}
 

@@ -9,12 +9,6 @@
 <body>
   <header class="topbar">
     <div class="brand">mosdns <span class="badge">Web UI</span></div>
-    <div class="auth-box">
-      <label for="tokenInput">Bearer Token</label>
-      <input id="tokenInput" type="password" placeholder="仅 Token 认证时需要" autocomplete="off">
-      <button id="saveTokenBtn" type="button">应用</button>
-      <span id="authHint" class="muted"></span>
-    </div>
   </header>
 
   <nav class="tabs" role="tablist">
@@ -83,16 +77,6 @@
         <button id="saveConfigBtn" type="button" class="primary">保存</button>
         <span id="configStatus" class="muted"></span>
       </div>
-      <h3>备份与回滚</h3>
-      <div class="controls">
-        <label for="rollbackRev">备份版本</label>
-        <select id="rollbackRev"></select>
-        <button id="rollbackBtn" type="button">回滚</button>
-      </div>
-      <table id="backupTable" class="data-table">
-        <thead><tr><th>版本</th><th>大小</th><th>时间</th></tr></thead>
-        <tbody></tbody>
-      </table>
     </section>
 
     <section id="tab-dns" class="panel">

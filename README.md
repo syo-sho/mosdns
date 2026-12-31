@@ -14,8 +14,7 @@ docker 镜像: [docker hub](https://hub.docker.com/r/irinesistiana/mosdns)
 webui:
   enable: true
   listen: "127.0.0.1:8080"
-  allow_write_config: false      # 是否允许页面保存/回滚配置
-  history_backups: 5             # 备份轮转数量（0..100）
+  allow_write_config: false      # 是否允许页面保存配置
   # 非本机监听必须配置 basic_auth_user/basic_auth_password
   # basic_auth_user: "admin"
   # basic_auth_password: "change-me"

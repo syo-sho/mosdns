@@ -85,7 +85,6 @@ type webuiDNSServerInfo struct {
 type webuiAccessInfo struct {
 	AuthEnabled      bool `json:"auth_enabled"`
 	AllowWriteConfig bool `json:"allow_write_config"`
-	HistoryBackups   int  `json:"history_backups"`
 }
 
 type webuiStatusResponse struct {
@@ -111,25 +110,13 @@ type webuiConfigPutRequest struct {
 	ValidateOnly bool   `json:"validate_only"`
 }
 
-type webuiBackupInfo struct {
-	Revision int    `json:"revision"`
-	Size     int64  `json:"size"`
-	ModTime  string `json:"mod_time"`
-}
-
 type webuiConfigResponse struct {
-	Path           string            `json:"path"`
-	Content        string            `json:"content"`
-	Size           int64             `json:"size"`
-	IsMain         bool              `json:"is_main"`
-	Backups        []webuiBackupInfo `json:"backups"`
-	RequiresReload bool              `json:"requires_reload,omitempty"`
-	Message        string            `json:"message,omitempty"`
-}
-
-type webuiRollbackRequest struct {
-	Path     string `json:"path"`
-	Revision int    `json:"revision"`
+	Path           string `json:"path"`
+	Content        string `json:"content"`
+	Size           int64  `json:"size"`
+	IsMain         bool   `json:"is_main"`
+	RequiresReload bool   `json:"requires_reload,omitempty"`
+	Message        string `json:"message,omitempty"`
 }
 
 type webuiDNSQueryRequest struct {
@@ -150,7 +137,6 @@ func (a *webuiAPI) handleStatus(w http.ResponseWriter, req *http.Request) {
 		WebUI: webuiAccessInfo{
 			AuthEnabled:      a.cfg.HasAuth(),
 			AllowWriteConfig: a.cfg.AllowWriteConfig,
-			HistoryBackups:   a.cfg.HistoryBackups,
 		},
 		Listen: webuiListenInfo{
 			DNSServers: make([]webuiDNSServerInfo, 0),
@@ -234,7 +220,6 @@ func (a *webuiAPI) handleGetConfig(w http.ResponseWriter, req *http.Request) {
 		Content: string(data),
 		Size:    int64(len(data)),
 		IsMain:  a.isMainConfig(abs),
-		Backups: listBackups(abs, a.cfg.HistoryBackups),
 	})
 }
 
@@ -274,8 +259,7 @@ func (a *webuiAPI) handlePutConfig(w http.ResponseWriter, req *http.Request) {
 		})
 		return
 	}
-	backups := a.cfg.HistoryBackups
-	if err := atomicWriteFile(abs, data, backups); err != nil {
+	if err := atomicWriteFile(abs, data); err != nil {
 		writeWebUIJSONError(w, http.StatusInternalServerError, "write_failed", err.Error())
 		return
 	}
@@ -283,67 +267,8 @@ func (a *webuiAPI) handlePutConfig(w http.ResponseWriter, req *http.Request) {
 		Path:           a.relPath(abs),
 		Size:           int64(len(data)),
 		IsMain:         isMain,
-		Backups:        listBackups(abs, backups),
 		RequiresReload: true,
 		Message:        "文件已原子保存；mosdns v5 不支持无损热重载，需通过外部托管执行受控重启后生效",
-	})
-}
-
-func (a *webuiAPI) handleRollback(w http.ResponseWriter, req *http.Request) {
-	if !a.cfg.AllowWriteConfig {
-		writeWebUIJSONError(w, http.StatusForbidden, "config_write_disabled", "webui.allow_write_config is disabled")
-		return
-	}
-	var payload webuiRollbackRequest
-	if !decodeWebUIJSON(w, req, &payload) {
-		return
-	}
-	rel := payload.Path
-	if rel == "" {
-		rel = a.mainConfigRelPath()
-	}
-	abs, err := safeConfigPath(a.workDir, rel)
-	if err != nil {
-		writeWebUIJSONError(w, http.StatusBadRequest, "invalid_path", err.Error())
-		return
-	}
-	rev := payload.Revision
-	if rev == 0 {
-		rev = 1
-	}
-	if rev < 1 || rev > a.cfg.HistoryBackups {
-		writeWebUIJSONError(w, http.StatusBadRequest, "invalid_revision", fmt.Sprintf("revision must be between 1 and %d", a.cfg.HistoryBackups))
-		return
-	}
-	backupPath := fmt.Sprintf("%s.bak.%d", abs, rev)
-	if _, err := safeConfigPath(a.workDir, a.relPath(backupPath)); err != nil {
-		writeWebUIJSONError(w, http.StatusBadRequest, "invalid_path", err.Error())
-		return
-	}
-	data, err := os.ReadFile(backupPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			writeWebUIJSONError(w, http.StatusNotFound, "backup_not_found", "requested backup revision does not exist")
-			return
-		}
-		writeWebUIJSONError(w, http.StatusInternalServerError, "read_failed", "failed to read backup file")
-		return
-	}
-	if err := validateConfigData(abs, data, a.isMainConfig(abs)); err != nil {
-		writeWebUIJSONError(w, http.StatusBadRequest, "invalid_backup", err.Error())
-		return
-	}
-	// Rollback does not rotate backups, so previous revisions remain available.
-	if err := atomicWriteFile(abs, data, 0); err != nil {
-		writeWebUIJSONError(w, http.StatusInternalServerError, "write_failed", err.Error())
-		return
-	}
-	writeWebUIJSON(w, http.StatusOK, map[string]any{
-		"status":          "rolled_back",
-		"path":            a.relPath(abs),
-		"revision":        rev,
-		"requires_reload": true,
-		"message":         "备份已写回磁盘（未轮转备份历史）；需通过外部托管执行受控重启后生效",
 	})
 }
 
@@ -351,7 +276,7 @@ func (a *webuiAPI) handleReload(w http.ResponseWriter, req *http.Request) {
 	writeWebUIJSON(w, http.StatusNotImplemented, webuiErrorResponse{
 		Error:           "mosdns v5 does not support lossless hot reload",
 		Code:            "reload_not_supported",
-		Hint:            "请通过外部进程管理器执行受控重启（例如 systemctl restart mosdns、docker restart <container> 或 supervisorctl restart mosdns）；如需回退配置，可先调用 POST /api/v1/config/rollback 再重启。",
+		Hint:            "请通过外部进程管理器执行受控重启（例如 systemctl restart mosdns、docker restart <container> 或 supervisorctl restart mosdns）。",
 		RestartRequired: true,
 	})
 }
@@ -601,9 +526,9 @@ func validateConfigData(path string, data []byte, isMain bool) error {
 	return nil
 }
 
-// atomicWriteFile writes data via a temp file in the same directory, rotates up
-// to backups numbered copies of the existing target, then renames into place.
-func atomicWriteFile(path string, data []byte, backups int) error {
+// atomicWriteFile writes data via a temp file in the same directory, then
+// renames it into place.
+func atomicWriteFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -635,53 +560,11 @@ func atomicWriteFile(path string, data []byte, backups int) error {
 		return err
 	}
 
-	if backups > 0 {
-		if _, err := os.Stat(path); err == nil {
-			if err := rotateBackups(path, backups); err != nil {
-				return err
-			}
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
-}
-
-func rotateBackups(path string, backups int) error {
-	for i := backups; i >= 2; i-- {
-		src := fmt.Sprintf("%s.bak.%d", path, i-1)
-		dst := fmt.Sprintf("%s.bak.%d", path, i)
-		if err := os.Rename(src, dst); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return err
-		}
-	}
-	return os.Rename(path, path+".bak.1")
-}
-
-func listBackups(path string, max int) []webuiBackupInfo {
-	out := make([]webuiBackupInfo, 0)
-	if max <= 0 {
-		return out
-	}
-	for i := 1; i <= max; i++ {
-		info, err := os.Stat(fmt.Sprintf("%s.bak.%d", path, i))
-		if err != nil {
-			continue
-		}
-		out = append(out, webuiBackupInfo{
-			Revision: i,
-			Size:     info.Size(),
-			ModTime:  info.ModTime().Format(time.RFC3339),
-		})
-	}
-	return out
 }
 
 // webuiErrorResponse is the unified JSON error body for the Web UI.
@@ -727,9 +610,9 @@ func webuiSecurityHeaders(next http.Handler) http.Handler {
 // webuiAuthMiddleware enforces the Web UI access policy.
 //
 // When credentials are configured, both local and remote clients must
-// authenticate with either HTTP Basic Auth or a Bearer token. Otherwise, only
-// loopback clients are allowed. X-Forwarded-For and similar headers are never
-// trusted for granting access.
+// authenticate with HTTP Basic Auth. Otherwise, only loopback clients are
+// allowed. X-Forwarded-For and similar headers are never trusted for granting
+// access.
 func webuiAuthMiddleware(cfg WebUIConfig) func(http.Handler) http.Handler {
 	authEnabled := cfg.HasAuth()
 	challenge := webuiAuthChallenge(cfg)
@@ -755,38 +638,23 @@ func webuiAuthMiddleware(cfg WebUIConfig) func(http.Handler) http.Handler {
 }
 
 func webuiAuthChallenge(cfg WebUIConfig) string {
-	var schemes []string
 	if cfg.hasBasicAuth() {
-		schemes = append(schemes, `Basic realm="mosdns webui"`)
+		return `Basic realm="mosdns webui"`
 	}
-	if len(cfg.Token) > 0 {
-		schemes = append(schemes, `Bearer realm="mosdns webui"`)
-	}
-	return strings.Join(schemes, ", ")
+	return ""
 }
 
 func webuiCheckAuth(r *http.Request, cfg WebUIConfig) bool {
-	if cfg.hasBasicAuth() {
-		user, pass, ok := r.BasicAuth()
-		if ok {
-			userOK := subtle.ConstantTimeCompare([]byte(user), []byte(cfg.BasicAuthUser)) == 1
-			passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(cfg.BasicAuthPassword)) == 1
-			if userOK && passOK {
-				return true
-			}
-		}
+	if !cfg.hasBasicAuth() {
+		return false
 	}
-	if len(cfg.Token) > 0 {
-		const prefix = "Bearer "
-		header := r.Header.Get("Authorization")
-		if len(header) > len(prefix) && strings.EqualFold(header[:len(prefix)], prefix) {
-			token := strings.TrimSpace(header[len(prefix):])
-			if subtle.ConstantTimeCompare([]byte(token), []byte(cfg.Token)) == 1 {
-				return true
-			}
-		}
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return false
 	}
-	return false
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(cfg.BasicAuthUser)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(cfg.BasicAuthPassword)) == 1
+	return userOK && passOK
 }
 
 // webuiIsLocalClient derives the client address solely from RemoteAddr.

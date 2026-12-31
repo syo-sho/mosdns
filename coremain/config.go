@@ -33,10 +33,6 @@ import (
 const (
 	// DefaultWebUIListen binds the Web UI to loopback only.
 	DefaultWebUIListen = "127.0.0.1:8080"
-	// DefaultWebUIHistoryBackups is used when webui.history_backups is omitted or 0.
-	DefaultWebUIHistoryBackups = 5
-	// MaxWebUIHistoryBackups caps the number of retained config backups.
-	MaxWebUIHistoryBackups = 100
 )
 
 type Config struct {
@@ -70,21 +66,19 @@ type APIConfig struct {
 //
 // Access policy: when no authentication is configured, the Web UI listens on
 // loopback only and rejects non-loopback clients. A non-loopback listen address
-// requires Basic Auth and/or a Bearer token to be configured explicitly.
+// requires Basic Auth to be configured explicitly.
 type WebUIConfig struct {
 	Enable            bool            `yaml:"enable"`
 	Listen            string          `yaml:"listen"`
 	BasicAuthUser     string          `yaml:"basic_auth_user"`
 	BasicAuthPassword string          `yaml:"basic_auth_password"`
-	Token             string          `yaml:"token"`
 	AllowWriteConfig  bool            `yaml:"allow_write_config"`
-	HistoryBackups    int             `yaml:"history_backups"`
 	QueryLog          querylog.Config `yaml:"query_log"`
 }
 
 // HasAuth reports whether explicit authentication credentials are configured.
 func (c WebUIConfig) HasAuth() bool {
-	return c.hasBasicAuth() || len(c.Token) > 0
+	return c.hasBasicAuth()
 }
 
 func (c WebUIConfig) hasBasicAuth() bool {
@@ -106,14 +100,8 @@ func (c *WebUIConfig) Validate() error {
 	if (len(c.BasicAuthUser) == 0) != (len(c.BasicAuthPassword) == 0) {
 		return errors.New("webui: basic_auth_user and basic_auth_password must be set together")
 	}
-	if c.HistoryBackups < 0 || c.HistoryBackups > MaxWebUIHistoryBackups {
-		return fmt.Errorf("webui.history_backups must be between 0 and %d", MaxWebUIHistoryBackups)
-	}
-	if c.HistoryBackups == 0 {
-		c.HistoryBackups = DefaultWebUIHistoryBackups
-	}
 	if !webuiIsLoopbackListen(c.Listen) && !c.HasAuth() {
-		return errors.New("webui: non-loopback listen address requires basic auth or token")
+		return errors.New("webui: non-loopback listen address requires basic auth")
 	}
 	if c.QueryLog.Enable {
 		return c.QueryLog.Validate()

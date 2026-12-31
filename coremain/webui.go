@@ -73,7 +73,6 @@ func newWebUIRouter(cfg WebUIConfig, m *Mosdns) *chi.Mux {
 		r.Get("/logs", api.handleLogs)
 		r.Get("/config", api.handleGetConfig)
 		r.Put("/config", api.handlePutConfig)
-		r.Post("/config/rollback", api.handleRollback)
 		r.Post("/reload", api.handleReload)
 		r.Post("/dns-query", api.handleDNSQuery)
 		r.Get("/queries", api.handleGetQueries)

@@ -2,7 +2,6 @@
 
 const apiBase = "/api/v1";
 let currentConfigPath = "config.yaml";
-let currentBackups = [];
 let confirmResolver = null;
 let queryLive = true;
 let queryStreamCtrl = null;
@@ -42,8 +41,6 @@ function closeConfirm(result) {
 
 async function api(path, options) {
   const opts = Object.assign({ headers: {} }, options || {});
-  const token = sessionStorage.getItem("mosdns_token") || "";
-  if (token) opts.headers["Authorization"] = "Bearer " + token;
   if (opts.body && typeof opts.body === "object" && !(opts.body instanceof FormData)) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(opts.body);
@@ -59,7 +56,7 @@ async function api(path, options) {
   if (!resp.ok) {
     const msg = (body && body.error) || ("HTTP " + resp.status);
     const hint = (body && body.hint) ? "\n" + body.hint : "";
-    if (resp.status === 401) $("authHint").textContent = "认证失败，请检查 Token 或 Basic Auth";
+    if (resp.status === 401) toast("认证失败，请检查 Basic Auth", "error");
     throw new Error(msg + hint);
   }
   return body;
@@ -85,8 +82,7 @@ async function loadStatus() {
       card("工作目录", s.work_dir),
       card("主配置文件", s.config_file),
       card("Web UI 写配置", s.webui && s.webui.allow_write_config ? "已开启" : "已关闭"),
-      card("Web UI 认证", s.webui && s.webui.auth_enabled ? "已开启" : "未开启（仅本机）"),
-      card("历史备份数", s.webui && s.webui.history_backups)
+      card("Web UI 认证", s.webui && s.webui.auth_enabled ? "已开启" : "未开启（仅本机）")
     ].join("");
     const l = s.listen || {};
     $("listenList").innerHTML = [
@@ -121,19 +117,6 @@ async function loadLogs() {
   }
 }
 
-function renderBackups(backups) {
-  currentBackups = backups || [];
-  const tbody = $("backupTable").querySelector("tbody");
-  tbody.innerHTML = currentBackups.length
-    ? currentBackups.map((b) => "<tr><td>" + esc(b.revision) + "</td><td>" + esc(b.size) + " B</td><td>" + esc(b.mod_time) + "</td></tr>").join("")
-    : '<tr><td colspan="3" class="muted">暂无备份</td></tr>';
-  const sel = $("rollbackRev");
-  sel.innerHTML = currentBackups.length
-    ? currentBackups.map((b) => '<option value="' + esc(b.revision) + '">备份 #' + esc(b.revision) + " (" + esc(b.mod_time) + ")</option>").join("")
-    : '<option value="">无可用备份</option>';
-  $("rollbackBtn").disabled = currentBackups.length === 0;
-}
-
 async function loadConfig() {
   const path = $("configPath").value.trim();
   if (!path) { toast("请输入文件路径", "error"); return; }
@@ -141,7 +124,6 @@ async function loadConfig() {
   try {
     const res = await api("/config?path=" + encodeURIComponent(path));
     $("configContent").value = res.content || "";
-    renderBackups(res.backups);
     $("configStatus").textContent = "已读取 " + res.path + " (" + res.size + " B)";
   } catch (e) {
     toast(e.message, "error");
@@ -167,7 +149,7 @@ async function saveConfig() {
   const path = $("configPath").value.trim() || currentConfigPath;
   const ok = await confirmDialog(
     "确认保存配置",
-    "文件: " + path + "\n将先进行 YAML/语法校验，然后原子替换写盘并保留历史备份。\n\n注意：保存不会热重载，需通过外部托管执行受控重启后生效。"
+    "文件: " + path + "\n将先进行 YAML/语法校验，然后原子替换写盘。\n\n注意：保存不会热重载，需通过外部托管执行受控重启后生效。"
   );
   if (!ok) return;
   try {
@@ -175,27 +157,8 @@ async function saveConfig() {
       method: "PUT",
       body: { path: path, content: $("configContent").value }
     });
-    renderBackups(res.backups);
     $("configStatus").textContent = "已保存 " + res.path + "，需受控重启生效";
     toast("保存成功，请受控重启 mosdns 生效", "ok");
-  } catch (e) {
-    toast(e.message, "error");
-  }
-}
-
-async function rollbackConfig() {
-  const rev = Number($("rollbackRev").value);
-  if (!rev) return;
-  const path = $("configPath").value.trim() || currentConfigPath;
-  const ok = await confirmDialog(
-    "确认回滚配置",
-    "文件: " + path + "\n将把备份 #" + rev + " 写回磁盘（保留备份历史）。\n\n注意：回滚不会热重载，需通过外部托管执行受控重启后生效。"
-  );
-  if (!ok) return;
-  try {
-    await api("/config/rollback", { method: "POST", body: { path: path, revision: rev } });
-    await loadConfig();
-    toast("已回滚到备份 #" + rev + "，请受控重启 mosdns 生效", "ok");
   } catch (e) {
     toast(e.message, "error");
   }
@@ -452,10 +415,7 @@ function startQueryStream() {
   if (!queryLive) return;
   const ctrl = new AbortController();
   queryStreamCtrl = ctrl;
-  const headers = {};
-  const token = sessionStorage.getItem("mosdns_token") || "";
-  if (token) headers["Authorization"] = "Bearer " + token;
-  fetch(apiBase + "/queries/stream", { headers: headers, signal: ctrl.signal })
+  fetch(apiBase + "/queries/stream", { signal: ctrl.signal })
     .then(async (resp) => {
       if (!resp.ok || !resp.body) throw new Error("实时流连接失败 HTTP " + resp.status);
       const reader = resp.body.getReader();
@@ -533,13 +493,6 @@ function bindEvents() {
       }
     });
   });
-  $("saveTokenBtn").addEventListener("click", () => {
-    const tok = $("tokenInput").value.trim();
-    if (tok) sessionStorage.setItem("mosdns_token", tok);
-    else sessionStorage.removeItem("mosdns_token");
-    $("authHint").textContent = tok ? "Token 已应用（仅当前会话）" : "已清除 Token";
-    loadStatus();
-  });
   $("refreshStatusBtn").addEventListener("click", loadStatus);
   $("refreshLogsBtn").addEventListener("click", loadLogs);
   $("logAuto").addEventListener("change", () => {
@@ -549,7 +502,6 @@ function bindEvents() {
   $("loadConfigBtn").addEventListener("click", loadConfig);
   $("validateConfigBtn").addEventListener("click", validateConfig);
   $("saveConfigBtn").addEventListener("click", saveConfig);
-  $("rollbackBtn").addEventListener("click", rollbackConfig);
   $("dnsQueryBtn").addEventListener("click", runDNSQuery);
   $("queryLive").addEventListener("change", () => {
     queryLive = $("queryLive").checked;
