@@ -144,7 +144,7 @@ type webuiDNSQueryRequest struct {
 func (a *webuiAPI) handleStatus(w http.ResponseWriter, req *http.Request) {
 	resp := webuiStatusResponse{
 		Version:       Version,
-		StartTime:     processStartTime.Format(time.RFC3339),
+		StartTime:     processStartTime.In(querylog.DisplayLocation).Format(time.RFC3339),
 		UptimeSeconds: int64(time.Since(processStartTime).Seconds()),
 		WorkDir:       a.workDir,
 		WebUI: webuiAccessInfo{

@@ -300,7 +300,7 @@ function queryMatches(e) {
   if (!queryMatchesRcode(e, r)) return false;
   if (q) {
     if (queryMatchesType(e, q) || queryMatchesRcode(e, q)) return true;
-    const blob = [e.qname, e.client_ip, e.summary, e.upstream, e.sequence, e.error || ""]
+    const blob = [e.qname, e.client_ip, e.summary, e.upstream, e.upstream_addr, e.sequence, e.error || ""]
       .concat(e.answers || []).join(" ").toLowerCase();
     if (!blob.includes(q)) return false;
   }
@@ -313,9 +313,11 @@ function formatTimeShort(iso) {
   const s = String(iso || "");
   const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})/);
   if (!m) return s;
-  const now = new Date();
-  const sameDay = m[1] === String(now.getFullYear()) &&
-    m[2] === pad2(now.getMonth() + 1) && m[3] === pad2(now.getDate());
+  // Timestamps are recorded in UTC+8; compare "same day" in UTC+8 regardless
+  // of the browser's local timezone.
+  const now8 = new Date(Date.now() + 8 * 3600 * 1000);
+  const sameDay = m[1] === String(now8.getUTCFullYear()) &&
+    m[2] === pad2(now8.getUTCMonth() + 1) && m[3] === pad2(now8.getUTCDate());
   return sameDay
     ? (m[4] + ":" + m[5] + ":" + m[6])
     : (m[2] + "-" + m[3] + " " + m[4] + ":" + m[5] + ":" + m[6]);
@@ -328,10 +330,16 @@ function formatElapsed(ms) {
   return v.toFixed(1) + " ms";
 }
 
+function compactAnswer(rr) {
+  const s = String(rr).replace(/\s+/g, " ").trim();
+  return s.length > 80 ? s.slice(0, 80) + "..." : s;
+}
+
 function querySummaryText(e) {
   const parts = [];
   if (e.cache_hit) parts.push("缓存命中");
   if (e.upstream) parts.push("↑" + e.upstream);
+  if (e.upstream_addr && e.upstream_addr !== e.upstream) parts.push("DNS:" + e.upstream_addr);
   const highlights = [];
   for (const rr of (e.answers || [])) {
     const f = String(rr).split(/\s+/);
@@ -342,7 +350,15 @@ function querySummaryText(e) {
     if (!highlights.includes(item)) highlights.push(item);
     if (highlights.length >= 2) break;
   }
-  return parts.concat(highlights).join(" · ") || e.summary || "";
+  if (highlights.length) return parts.concat(highlights).join(" · ");
+  const raw = [];
+  for (const rr of (e.answers || [])) {
+    const item = compactAnswer(rr);
+    if (!item) continue;
+    raw.push(item);
+    if (raw.length >= 2) break;
+  }
+  return parts.concat(raw).join(" · ") || e.summary || "";
 }
 
 function renderQueryStats(stats) {
@@ -379,7 +395,7 @@ function renderQueryTable() {
       '<td title="' + esc(qt.title) + '">' + esc(qt.cell) + "</td>" +
       '<td class="query-rcode rcode-' + esc(rc.name) + '" title="' + esc(rc.name) + '">' + esc(rc.cell) + "</td>" +
       '<td class="query-elapsed">' + esc(formatElapsed(e.elapsed_ms)) + "</td>" +
-      '<td class="query-summary-cell" title="' + esc(e.summary || summary) + '">' + esc(summary) + "</td></tr>";
+      '<td class="query-summary-cell" title="' + esc(summary || e.summary) + '">' + esc(summary) + "</td></tr>";
     if (queryExpandedId === e.id) {
       const answers = (e.answers || []).length
         ? (e.answers || []).join("\n")
@@ -387,6 +403,7 @@ function renderQueryTable() {
       const chain = [
         e.sequence ? "sequence: " + e.sequence : "",
         e.upstream ? "上游 Tag: " + e.upstream : "",
+        e.upstream_addr ? "上游 DNS: " + e.upstream_addr : "",
         "缓存命中: " + (e.cache_hit ? "是" : "否"),
         e.error ? "错误: " + e.error : ""
       ].filter(Boolean).join(" · ");

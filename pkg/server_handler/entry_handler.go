@@ -142,6 +142,12 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 		for _, rr := range resp.Answer {
 			answers = append(answers, rr.String())
 		}
+		// NXDOMAIN/NODATA responses often carry only authority records (e.g. SOA).
+		if len(answers) == 0 {
+			for _, rr := range resp.Ns {
+				answers = append(answers, rr.String())
+			}
+		}
 		protocol := serverMeta.Protocol
 		if protocol == "" {
 			protocol = inferProtocol(serverMeta)

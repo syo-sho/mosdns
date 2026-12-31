@@ -148,7 +148,7 @@ func TestMetaHooksAndTimingBreakdown(t *testing.T) {
 	qCtx := query_context.NewContext(new(dns.Msg))
 	MarkCacheHit(qCtx)
 	MarkSequence(qCtx, "main_sequence")
-	MarkUpstream(qCtx, "ali_doh", 8)
+	MarkUpstream(qCtx, "ali_doh", "https://dns.alidns.com/dns-query", 8)
 	AddCacheTime(qCtx, 1.5)
 	Copy := qCtx.Copy()
 	MarkCacheHit(Copy)
@@ -157,8 +157,18 @@ func TestMetaHooksAndTimingBreakdown(t *testing.T) {
 	rec.Meta = getMeta(qCtx)
 	Global().Record(rec)
 	e := Global().Query(Filter{}).Entries[0]
-	if !e.CacheHit || e.Sequence != "main_sequence" || e.Upstream != "ali_doh" {
+	if !e.CacheHit || e.Sequence != "main_sequence" || e.Upstream != "ali_doh" ||
+		e.UpstreamAddr != "https://dns.alidns.com/dns-query" {
 		t.Fatalf("meta not recorded: %+v", e)
+	}
+	if !strings.HasSuffix(e.Time, "+08:00") {
+		t.Fatalf("timestamp is not UTC+8: %q", e.Time)
+	}
+	if !strings.Contains(e.Summary, "dns:https://dns.alidns.com/dns-query") {
+		t.Fatalf("upstream address missing from summary: %q", e.Summary)
+	}
+	if Global().Query(Filter{Keyword: "dns.alidns.com"}).Total != 1 {
+		t.Fatal("keyword search did not match upstream address")
 	}
 	if e.QName != "example.com" || e.QType != "A" || e.Rcode != "NOERROR" {
 		t.Fatalf("fields = %+v", e)
@@ -272,6 +282,23 @@ func TestQTypeAndRCodeFilterCompat(t *testing.T) {
 		if got := r.Query(c.filter).Total; got != c.want {
 			t.Errorf("%s: total = %d, want %d", c.name, got, c.want)
 		}
+	}
+}
+
+func TestSummaryFallsBackToAnswerRecords(t *testing.T) {
+	if got := buildSummary(false, "", "", "", []string{
+		"example.com.\t300\tIN\tMX\t10 mail.example.com.",
+		"example.com.\t300\tIN\tTXT\t\"v=spf1 -all\"",
+	}); !strings.Contains(got, "MX") || !strings.Contains(got, "TXT") {
+		t.Fatalf("summary did not include answer records: %q", got)
+	}
+	if got := buildSummary(false, "", "", "https://1.1.1.1/dns-query", nil); got != "dns:https://1.1.1.1/dns-query" {
+		t.Fatalf("summary = %q", got)
+	}
+	// Long answers are compacted to avoid an oversized summary line.
+	long := "example.com.\t300\tIN\tTXT\t\"" + strings.Repeat("x", 200) + "\""
+	if got := buildSummary(false, "", "", "", []string{long}); len(got) > maxSummaryLen || !strings.Contains(got, "...") {
+		t.Fatalf("long answer summary = %q (len=%d)", got, len(got))
 	}
 }
 

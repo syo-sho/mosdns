@@ -51,6 +51,9 @@ const (
 
 var metaKey = query_context.RegKey()
 
+// DisplayLocation is the fixed UTC+8 time zone used for recorded timestamps.
+var DisplayLocation = time.FixedZone("UTC+8", 8*60*60)
+
 // rcodeNameToCode maps standard DNS RCODE names to numeric codes.
 // Unknown codes are not mapped and are displayed as-is.
 var rcodeNameToCode = map[string]int{
@@ -166,33 +169,35 @@ type Timing struct {
 
 // Entry is one recorded DNS request/response.
 type Entry struct {
-	ID         uint64   `json:"id"`
-	Time       string   `json:"time"`
-	ClientIP   string   `json:"client_ip"`
-	Protocol   string   `json:"protocol"`
-	QName      string   `json:"qname"`
-	QType      string   `json:"qtype"`
-	Rcode      string   `json:"rcode"`
-	RcodeValue int      `json:"rcode_value"`
-	ElapsedMS  float64  `json:"elapsed_ms"`
-	CacheHit   bool     `json:"cache_hit"`
-	Sequence   string   `json:"sequence,omitempty"`
-	Upstream   string   `json:"upstream,omitempty"`
-	Summary    string   `json:"summary"`
-	Answers    []string `json:"answers,omitempty"`
-	Timing     Timing   `json:"timing"`
-	Error      string   `json:"error,omitempty"`
+	ID           uint64   `json:"id"`
+	Time         string   `json:"time"`
+	ClientIP     string   `json:"client_ip"`
+	Protocol     string   `json:"protocol"`
+	QName        string   `json:"qname"`
+	QType        string   `json:"qtype"`
+	Rcode        string   `json:"rcode"`
+	RcodeValue   int      `json:"rcode_value"`
+	ElapsedMS    float64  `json:"elapsed_ms"`
+	CacheHit     bool     `json:"cache_hit"`
+	Sequence     string   `json:"sequence,omitempty"`
+	Upstream     string   `json:"upstream,omitempty"`
+	UpstreamAddr string   `json:"upstream_addr,omitempty"`
+	Summary      string   `json:"summary"`
+	Answers      []string `json:"answers,omitempty"`
+	Timing       Timing   `json:"timing"`
+	Error        string   `json:"error,omitempty"`
 }
 
 // Meta carries in-flight plugin metadata on a query_context.Context.
 // It is mutex-protected because lazy cache updates shallow-copy the kv map.
 type Meta struct {
-	mu         sync.Mutex
-	cacheHit   bool
-	sequence   string
-	upstream   string
-	cacheMS    float64
-	upstreamMS float64
+	mu           sync.Mutex
+	cacheHit     bool
+	sequence     string
+	upstream     string
+	upstreamAddr string
+	cacheMS      float64
+	upstreamMS   float64
 }
 
 // CurrentMeta returns metadata attached to qCtx, without allocating.
@@ -237,12 +242,16 @@ func AddCacheTime(qCtx *query_context.Context, ms float64) {
 	}
 }
 
-// MarkUpstream records the winning upstream tag and its exchange duration.
-func MarkUpstream(qCtx *query_context.Context, tag string, ms float64) {
+// MarkUpstream records the winning upstream tag, its address and exchange
+// duration. tag may be empty; addr is the actual DNS server address.
+func MarkUpstream(qCtx *query_context.Context, tag, addr string, ms float64) {
 	if m := getMeta(qCtx); m != nil {
 		m.mu.Lock()
 		if tag != "" {
 			m.upstream = tag
+		}
+		if addr != "" {
+			m.upstreamAddr = addr
 		}
 		m.upstreamMS += ms
 		m.mu.Unlock()
@@ -424,17 +433,19 @@ func (r *Recorder) Record(rec Record) {
 	elapsedMS = roundMS(elapsedMS)
 
 	var (
-		cacheHit   bool
-		sequence   string
-		upstream   string
-		cacheMS    float64
-		upstreamMS float64
+		cacheHit     bool
+		sequence     string
+		upstream     string
+		upstreamAddr string
+		cacheMS      float64
+		upstreamMS   float64
 	)
 	if rec.Meta != nil {
 		rec.Meta.mu.Lock()
 		cacheHit = rec.Meta.cacheHit
 		sequence = rec.Meta.sequence
 		upstream = rec.Meta.upstream
+		upstreamAddr = rec.Meta.upstreamAddr
 		cacheMS = rec.Meta.cacheMS
 		upstreamMS = rec.Meta.upstreamMS
 		rec.Meta.mu.Unlock()
@@ -459,7 +470,7 @@ func (r *Recorder) Record(rec Record) {
 		}
 	}
 
-	summary := buildSummary(cacheHit, sequence, upstream, answers)
+	summary := buildSummary(cacheHit, sequence, upstream, upstreamAddr, answers)
 	if cfg.RedactDomain && qname != "" {
 		summary = replaceFold(summary, qname, RedactDomain(qname))
 	}
@@ -471,20 +482,21 @@ func (r *Recorder) Record(rec Record) {
 	}
 
 	e := Entry{
-		ID:         r.nextSeq.Add(1),
-		Time:       time.Now().Format(time.RFC3339Nano),
-		ClientIP:   clientIP,
-		Protocol:   rec.Protocol,
-		QName:      qname,
-		QType:      qtype,
-		Rcode:      rcode,
-		RcodeValue: rec.Rcode,
-		ElapsedMS:  elapsedMS,
-		CacheHit:   cacheHit,
-		Sequence:   sequence,
-		Upstream:   upstream,
-		Summary:    summary,
-		Answers:    answers,
+		ID:           r.nextSeq.Add(1),
+		Time:         time.Now().In(DisplayLocation).Format(time.RFC3339Nano),
+		ClientIP:     clientIP,
+		Protocol:     rec.Protocol,
+		QName:        qname,
+		QType:        qtype,
+		Rcode:        rcode,
+		RcodeValue:   rec.Rcode,
+		ElapsedMS:    elapsedMS,
+		CacheHit:     cacheHit,
+		Sequence:     sequence,
+		Upstream:     upstream,
+		UpstreamAddr: upstreamAddr,
+		Summary:      summary,
+		Answers:      answers,
 		Timing: Timing{
 			CacheMS:    roundMS(cacheMS),
 			UpstreamMS: roundMS(upstreamMS),
@@ -777,8 +789,8 @@ func FormatClientIP(addr netip.Addr, redact bool) string {
 	return netip.PrefixFrom(addr, bits).Masked().Addr().String()
 }
 
-func buildSummary(cacheHit bool, sequence, upstream string, answers []string) string {
-	parts := make([]string, 0, 5)
+func buildSummary(cacheHit bool, sequence, upstream, upstreamAddr string, answers []string) string {
+	parts := make([]string, 0, 6)
 	if cacheHit {
 		parts = append(parts, "cache hit")
 	}
@@ -787,6 +799,9 @@ func buildSummary(cacheHit bool, sequence, upstream string, answers []string) st
 	}
 	if upstream != "" {
 		parts = append(parts, "upstream:"+upstream)
+	}
+	if upstreamAddr != "" && upstreamAddr != upstream {
+		parts = append(parts, "dns:"+upstreamAddr)
 	}
 	highlighted := make([]string, 0, 3)
 	for _, rr := range answers {
@@ -813,8 +828,32 @@ func buildSummary(cacheHit bool, sequence, upstream string, answers []string) st
 			break
 		}
 	}
-	parts = append(parts, highlighted...)
+	if len(highlighted) > 0 {
+		parts = append(parts, highlighted...)
+	} else {
+		// No A/AAAA/CNAME highlight: still show the actual response records.
+		raw := 0
+		for _, rr := range answers {
+			compact := compactAnswer(rr)
+			if compact == "" {
+				continue
+			}
+			parts = append(parts, compact)
+			raw++
+			if raw >= 2 {
+				break
+			}
+		}
+	}
 	return strings.Join(parts, " · ")
+}
+
+func compactAnswer(rr string) string {
+	s := strings.Join(strings.Fields(rr), " ")
+	if len(s) > 80 {
+		s = s[:80] + "..."
+	}
+	return s
 }
 
 func matchesKeyword(e Entry, kw string) bool {
@@ -824,6 +863,7 @@ func matchesKeyword(e Entry, kw string) bool {
 		strings.Contains(strings.ToLower(e.ClientIP), kw) ||
 		strings.Contains(strings.ToLower(e.Summary), kw) ||
 		strings.Contains(strings.ToLower(e.Upstream), kw) ||
+		strings.Contains(strings.ToLower(e.UpstreamAddr), kw) ||
 		strings.Contains(strings.ToLower(e.Sequence), kw) ||
 		strings.Contains(strings.ToLower(e.Error), kw) {
 		return true

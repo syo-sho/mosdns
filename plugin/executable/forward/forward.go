@@ -278,9 +278,10 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	}
 
 	type res struct {
-		r     *dns.Msg
-		err   error
-		upTag string
+		r      *dns.Msg
+		err    error
+		upTag  string
+		upAddr string
 	}
 
 	start := time.Now()
@@ -319,7 +320,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 				}
 			}
 			select {
-			case resChan <- res{r: r, err: err, upTag: u.cfg.Tag}:
+			case resChan <- res{r: r, err: err, upTag: u.cfg.Tag, upAddr: u.cfg.Addr}:
 			case <-done:
 			}
 		}(qCtx.Id(), qCtx.QQuestion())
@@ -337,7 +338,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			if i < concurrent-1 && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
 				continue
 			}
-			querylog.MarkUpstream(qCtx, res.upTag, float64(time.Since(start))/float64(time.Millisecond))
+			querylog.MarkUpstream(qCtx, res.upTag, res.upAddr, float64(time.Since(start))/float64(time.Millisecond))
 			return r, nil
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
